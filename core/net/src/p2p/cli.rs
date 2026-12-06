@@ -3,7 +3,7 @@
 //! virtual sockets; a "session" here is a connection to a peer.
 
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
@@ -11,7 +11,7 @@ use futures::future::join_all;
 use futures::{FutureExt, TryFutureExt};
 
 use golem_p2p::iroh::TransportAddr;
-use golem_p2p::{PathKind, VerifiedRecord};
+use golem_p2p::{DiscoveryError, PathKind, VerifiedRecord};
 use ya_core_model::net::local::{
     self as model, FindNodeResponse, GsbPingResponse, SessionResponse, StatusError, StatusMetrics,
 };
@@ -23,7 +23,7 @@ use ya_service_bus::timeout::IntoTimeoutFuture;
 use ya_service_bus::typed::ServiceBinder;
 use ya_service_bus::{typed as bus, RpcEndpoint};
 
-use super::service::{from_p2p, to_p2p, P2pNet};
+use super::service::{from_p2p, is_public, to_p2p, P2pNet};
 
 const PING_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -79,19 +79,9 @@ pub(super) fn bind_service(net: &P2pNet) {
         ping(n.clone(), msg.nodes).map_err(status_err)
     });
 
-    // Stage 1 placeholder: the peers we are connected to. Stage 2 asks the
-    // directory for neighbours.
     let n = net.clone();
     let _ = bus::bind(model::BUS_ID, move |msg: model::ListNeighbours| {
-        connected_peers(n.clone())
-            .map_ok(move |peers| {
-                peers
-                    .into_iter()
-                    .map(|(id, _)| id)
-                    .take(msg.size as usize)
-                    .collect()
-            })
-            .map_err(status_err)
+        list_neighbours(n.clone(), msg.size as usize).map_err(status_err)
     });
 
     ServiceBinder::new(DIAGNOSTIC, &(), ())
@@ -107,20 +97,6 @@ fn metrics(tx: u64, rx: u64) -> StatusMetrics {
         rx_total: rx as usize,
         rx_current: 0.0,
         rx_avg: 0.0,
-    }
-}
-
-fn is_public(addr: &SocketAddr) -> bool {
-    match addr.ip() {
-        IpAddr::V4(ip) => {
-            !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified())
-        }
-        IpAddr::V6(ip) => {
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_unicast_link_local()
-                || ip.is_unique_local())
-        }
     }
 }
 
@@ -243,6 +219,26 @@ async fn disconnect(net: P2pNet, node: NodeId) -> anyhow::Result<()> {
         anyhow::bail!("Not connected to {node}");
     }
     Ok(())
+}
+
+/// The neighbours from the directory, closest first (the cached ones that
+/// broadcasts use). If the directory does not answer neighbour queries,
+/// the connected peers, which are then all that broadcasts reach.
+async fn list_neighbours(net: P2pNet, size: usize) -> anyhow::Result<Vec<NodeId>> {
+    let neighbourhood = net.neighbourhood();
+    match net
+        .run(async move { neighbourhood.get(size).await })
+        .await?
+    {
+        Ok(nodes) => Ok(nodes),
+        Err(DiscoveryError::Unsupported) => Ok(connected_peers(net)
+            .await?
+            .into_iter()
+            .map(|(id, _)| id)
+            .take(size)
+            .collect()),
+        Err(e) => Err(anyhow!("Neighbours from the directory: {e}")),
+    }
 }
 
 /// `(default id, path)` of every connected peer, one entry per peer.

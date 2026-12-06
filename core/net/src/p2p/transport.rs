@@ -2,10 +2,8 @@
 //! frames. Everything here runs in tasks on the p2p runtime and talks to the
 //! net thread only through channels (see the module docs of `p2p`).
 
-use std::collections::HashSet;
 use std::time::Duration;
 
-use rand::seq::SliceRandom;
 use tokio::sync::mpsc;
 
 use golem_p2p::iroh::endpoint::ReadExactError;
@@ -70,9 +68,10 @@ impl Drop for CallStreams {
     }
 }
 
-/// Sends one GSB request frame from `from` to `to` and, unless it is a push
-/// (`replies` is `None`), passes the reply chunks to `replies`. Always ends
-/// a call with a full chunk or an error, unless the caller went away.
+/// Sends one GSB request frame (or a `BroadcastRequest`) from `from` to `to`
+/// and, unless it is a push (`replies` is `None`), passes the reply chunks to
+/// `replies`. Always ends a call with a full chunk or an error, unless the
+/// caller went away.
 pub(super) async fn call(
     ep: Endpoint,
     from: NodeId,
@@ -361,26 +360,4 @@ async fn serve_call(
     }
     let _ = send.finish();
     let _ = tokio::time::timeout(DRAIN_TIMEOUT, send.stopped()).await;
-}
-
-/// Stage 1 placeholder for broadcasts: sends `frame` (a `BroadcastRequest`)
-/// to at most `limit` of the peers we are connected to right now. Stage 2
-/// replaces this with the neighbours the directory returns.
-pub(super) async fn broadcast(ep: Endpoint, from: NodeId, frame: Vec<u8>, limit: usize) {
-    let mut seen = HashSet::new();
-    let mut peers: Vec<golem_p2p::NodeId> = ep
-        .connections()
-        .into_iter()
-        .map(|c| c.peer())
-        .filter(|record| seen.insert(record.endpoint_id()))
-        .map(|record| record.default_id())
-        .collect();
-    peers.shuffle(&mut rand::thread_rng());
-    peers.truncate(limit);
-    log::trace!("Net: broadcast from {from} to {} peers", peers.len());
-
-    for peer in peers {
-        let to = from_p2p(peer);
-        tokio::spawn(call(ep.clone(), from, to, frame.clone(), None));
-    }
 }

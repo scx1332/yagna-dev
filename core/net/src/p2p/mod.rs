@@ -2,7 +2,7 @@
 //! (iroh: QUIC, TLS 1.3, hole punching, relays). Selected with
 //! `YA_NET_TYPE=p2p`; compiled only with the `p2p-net` feature. Nodes on it
 //! form a network of their own: they cannot talk to `hybrid` or `central`
-//! nodes. See `docs/golem-p2p-integration.md`, stage 1.
+//! nodes. See `docs/golem-p2p-integration.md`.
 //!
 //! # Threading model
 //!
@@ -59,8 +59,18 @@
 //! `/transfer/net` and their `/from` forms) use the same reliable streams;
 //! every call has a stream of its own, so a large transfer does not hold up
 //! other calls.
+//!
+//! # Broadcasts
+//!
+//! A broadcast goes to as many nodes as in the `hybrid` backend: the peers
+//! the node is connected to, then its neighbours from the directory, the
+//! nodes whose IDs are closest to its own (see [`neighbours`]). The
+//! directory answers neighbour queries only if its operator turned the
+//! option on; without it, broadcasts reach connected peers only, and the
+//! node logs that once.
 
 mod cli;
+mod neighbours;
 mod service;
 mod signer;
 mod transport;

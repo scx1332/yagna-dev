@@ -6,6 +6,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -19,7 +20,9 @@ use tokio::sync::mpsc;
 use golem_p2p::iroh::tls::CaTlsConfig;
 use golem_p2p::{Discovery, Endpoint, HttpDirectory, Identities, MultiDiscovery};
 use ya_core_model::identity::event::IdentityEvent;
-use ya_core_model::net::local::{SendBroadcastMessage, SendBroadcastStub};
+use ya_core_model::net::local::{
+    BindBroadcastError, BroadcastMessage, NewNeighbour, SendBroadcastMessage, SendBroadcastStub,
+};
 use ya_core_model::{identity, net, NodeId};
 use ya_sb_proto::codec::GsbMessage;
 use ya_service_bus::untyped::{Fn4HandlerExt, Fn4StreamHandlerExt};
@@ -27,6 +30,7 @@ use ya_service_bus::{
     serialization, typed, untyped as local_bus, Error, ResponseChunk, RpcEndpoint, RpcMessage,
 };
 
+use super::neighbours::{self, Neighbourhood};
 use super::signer::{self, GsbSigner};
 use super::transport::{self, Incoming, Reply};
 use crate::bcast::BCastService;
@@ -56,6 +60,22 @@ pub(super) fn public_address(addr: &str) -> Option<(NodeId, String)> {
     Some((id.parse().ok()?, format!("{}/{}", net::PUBLIC_PREFIX, path)))
 }
 
+/// Whether others can reach `addr` from the internet, as far as the address
+/// tells.
+pub(super) fn is_public(addr: &SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(ip) => {
+            !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified())
+        }
+        IpAddr::V6(ip) => {
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unicast_link_local()
+                || ip.is_unique_local())
+        }
+    }
+}
+
 /// The backend's state on the net thread. Cheap to clone.
 #[derive(Clone)]
 pub(super) struct P2pNet {
@@ -66,6 +86,7 @@ struct Inner {
     rt: Handle,
     ep: Endpoint,
     discovery: Arc<dyn Discovery>,
+    neighbourhood: Arc<Neighbourhood>,
     config: Arc<Config>,
     default_id: NodeId,
     /// All identities of this node, also locked ones: calls to them stay local.
@@ -81,6 +102,10 @@ impl P2pNet {
 
     pub(super) fn discovery(&self) -> Arc<dyn Discovery> {
         self.inner.discovery.clone()
+    }
+
+    pub(super) fn neighbourhood(&self) -> Arc<Neighbourhood> {
+        self.inner.neighbourhood.clone()
     }
 
     pub(super) fn default_id(&self) -> NodeId {
@@ -291,11 +316,17 @@ pub(super) async fn start_network(config: Arc<Config>, rt: Handle) -> anyhow::Re
         record.record().direct_addrs,
     );
 
+    let neighbourhood = Arc::new(Neighbourhood::new(
+        discovery.clone(),
+        default_id,
+        config.broadcast_size.max(config.pub_broadcast_size) as usize,
+    ));
     let net = P2pNet {
         inner: Rc::new(Inner {
             rt,
             ep,
             discovery,
+            neighbourhood,
             config,
             default_id,
             ids: RefCell::new(ids.all),
@@ -307,6 +338,7 @@ pub(super) async fn start_network(config: Arc<Config>, rt: Handle) -> anyhow::Re
     super::cli::bind_service(&net);
     bind_outgoing(&net);
     bind_broadcast(&net);
+    bind_neighbourhood_bcast(&net).await?;
     bind_identity_events(&net).await;
 
     let (incoming_tx, incoming_rx) = mpsc::channel(256);
@@ -560,11 +592,9 @@ async fn deliver_broadcast(bcast: BCastService, caller: NodeId, topic: String, d
     }
 }
 
-/// The topic registry (`Subscribe`) and `SendBroadcastMessage`.
-///
-/// Stage 1 placeholder: a broadcast goes to (at most
-/// `YA_NET_PUB_BROADCAST_SIZE` of) the peers this node is connected to at
-/// the moment. Stage 2 sends it to the neighbours the directory returns.
+/// The topic registry (`Subscribe`) and `SendBroadcastMessage`: a broadcast
+/// goes to connected peers and neighbours from the directory, as many as the
+/// `hybrid` backend sends it to (see [`neighbours`]).
 fn bind_broadcast(net: &P2pNet) {
     let bcast = net.bcast().clone();
     let _ = typed::bind(
@@ -612,11 +642,37 @@ fn send_broadcast(net: &P2pNet, caller: &str, msg: &[u8]) -> Result<(), Error> {
         data: msg.to_vec(),
     });
     let frame = codec::encode_message(request)?;
-    let limit = net.config().pub_broadcast_size as usize;
-    net.inner
-        .rt
-        .spawn(transport::broadcast(net.endpoint(), from, frame, limit));
+    let config = net.config();
+    let sizes = (
+        config.broadcast_size as usize,
+        config.pub_broadcast_size as usize,
+    );
+    net.inner.rt.spawn(neighbours::broadcast(
+        net.endpoint(),
+        net.neighbourhood(),
+        from,
+        frame,
+        sizes,
+    ));
     Ok(())
+}
+
+/// A node that starts broadcasts `NewNeighbour` (`send_bcast_new_neighbour`).
+/// As in the `hybrid` backend, its neighbours then ask the directory again
+/// at their next broadcast, so the new node is among those they reach; the
+/// market answers the same broadcast by sending its offers.
+async fn bind_neighbourhood_bcast(net: &P2pNet) -> Result<(), BindBroadcastError> {
+    let address = format!("{}/{}", net::local::BUS_ID, NewNeighbour::TOPIC);
+    let neighbourhood = net.neighbourhood();
+    super::bind_broadcast_with_caller(
+        &address,
+        move |caller, _: SendBroadcastMessage<NewNeighbour>| {
+            log::debug!("Net: new neighbour {caller}, asking the directory again at the next use");
+            neighbourhood.invalidate();
+            future::ok(())
+        },
+    )
+    .await
 }
 
 /// Identity lock and unlock: re-reads the identities and republishes the
