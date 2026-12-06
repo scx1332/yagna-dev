@@ -84,7 +84,7 @@ UDP bind address.
 
 **Stage 2 is done** (2026-12-06), except the market test suite and goth (see
 below). It needs golem-p2p with the neighbours query (golem-p2p `13baa61` or
-later; the `rev` in `core/net/Cargo.toml` still names `6459b31`). The
+later; `core/net/Cargo.toml` names `10aa482`). The
 directories have to run with the option on:
 
 ```sh
