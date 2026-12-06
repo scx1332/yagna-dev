@@ -143,7 +143,7 @@ extended-description = """The Next Golem Milestone.
 
 An open platform and marketplace for distributed computations.
 """
-features = ["static-openssl"]
+features = ["static-openssl", "p2p-net"]
 maintainer-scripts = "debian/core"
 name = "golem-requestor"
 
@@ -191,7 +191,7 @@ assets = [
   ],
 ]
 depends = "libgcc1, libc6 (>= 2.23)"
-features = ["static-openssl"]
+features = ["static-openssl", "p2p-net"]
 maintainer-scripts = "debian/provider"
 name = "golem-provider"
 replaces = "golem-requestor"
