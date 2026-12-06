@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use futures::future::join_all;
@@ -193,15 +193,12 @@ fn path_name(path: PathKind) -> &'static str {
 }
 
 fn record_response(record: &VerifiedRecord) -> FindNodeResponse {
-    let signed_at = Duration::from_micros(record.seq());
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
     FindNodeResponse {
         identities: record.identities().iter().copied().map(from_p2p).collect(),
         endpoints: record.record().direct_addrs.clone(),
-        // Seconds since the record was signed.
-        seen: now.saturating_sub(signed_at).as_secs(),
+        // When the record was signed, in seconds since the Unix epoch (the
+        // sequence number is that time in microseconds).
+        seen: record.seq() / 1_000_000,
         slot: 0,
         encryption: Vec::new(),
     }
