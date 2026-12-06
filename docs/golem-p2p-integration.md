@@ -24,16 +24,15 @@ Taken by the owner on 2026-12-06:
 
 ## What the first release contains
 
-Proposed scope following decision 4; items marked *(proposal)* are not
-confirmed by the owner yet.
+Scope following decision 4, confirmed by the owner on 2026-12-06.
 
 | Area | First release |
 |---|---|
 | Backend | A third `NetType` next to `central` and `hybrid`, in `core/net/src/p2p/`, selected with `YA_NET_TYPE`. ya-relay code stays untouched until the new backend works. |
 | Reliable GSB calls | Unary, streaming and no-reply calls on `/net` and `/from`: one QUIC stream per call, framed with the existing codec of the hybrid backend. |
 | Transfer channel | `/transfer/...` over the same streams. Each call has its own stream, so a separate connection is not needed. |
-| Unreliable channel, VPN | `/udp/...` over the same reliable streams, as the `central` backend does. VPN works, with lower performance under packet loss. No datagram API *(proposal)*. |
-| Broadcast | Market broadcasts go to neighbours returned by the directory, chosen as the relay server chooses them today *(proposal)*. Needs a change in golem-p2p. |
+| Unreliable channel, VPN | `/udp/...` over the same reliable streams, as the `central` backend does. VPN works, with lower performance under packet loss. No datagram API. |
+| Broadcast | Market broadcasts go to neighbours returned by the directory, chosen as the relay server chooses them today. The neighbours query is an option of the golem-p2p directory, off by default: a directory does not list its nodes unless its operator turns that on. The directories of this network turn it on. It is needed for now; another way to find neighbours may replace it later. |
 | Identities | Default identity and unlocked aliases; lock and unlock events update the node record. |
 | Caller identity | `IncomingStream::from()`, verified by golem-p2p against the peer's signed record. |
 | Configuration | Lists of relay URLs (https) and directory URLs instead of `YA_NET_RELAY_HOST`. |
@@ -70,8 +69,9 @@ In priority order, for the first release:
 
 1. Close idle connections and evict when the table is full. Today live peers
    stay connected forever and incoming connections are refused at 1024.
-2. Neighbours query in the directory, a matching client method, and a larger
-   limit for directory responses.
+2. Neighbours query in the directory, as an option that is off by default
+   (the directory then answers lookups by node ID only, as today), a matching
+   client method, and a larger limit for directory responses.
 3. Directory behind TLS, rate limiting per client.
 4. Configurable limits: concurrent streams per connection (256), queue of
    incoming streams (256), connection cap. A public stream type that cancels
