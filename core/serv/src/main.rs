@@ -679,7 +679,7 @@ impl ServiceCommand {
                         counter!("yagna.service.up", 1);
 
                         tokio::task::spawn_local(async move {
-                            ya_net::hybrid::send_bcast_new_neighbour().await
+                            ya_net::send_bcast_new_neighbour().await
                         });
                     }
                     rest

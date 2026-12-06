@@ -3,7 +3,7 @@ pub use ya_core_model::net::{
 };
 
 pub use config::{Config, NetType};
-pub use service::{bind_broadcast_with_caller, broadcast, Net};
+pub use service::{bind_broadcast_with_caller, broadcast, send_bcast_new_neighbour, Net};
 
 mod bcast;
 pub mod central;

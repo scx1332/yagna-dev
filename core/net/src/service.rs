@@ -110,6 +110,18 @@ where
     }
 }
 
+/// Tells the neighbours that this node started (a `NewNeighbour`
+/// broadcast), on the nets where broadcasts reach only neighbours.
+pub async fn send_bcast_new_neighbour() {
+    let net_type = { *NET_TYPE.read().unwrap() };
+    match net_type {
+        NetType::Central => {}
+        NetType::Hybrid => crate::hybrid::send_bcast_new_neighbour().await,
+        #[cfg(feature = "p2p-net")]
+        NetType::P2p => crate::p2p::send_bcast_new_neighbour().await,
+    }
+}
+
 /// Chooses one of implementations of `bind_broadcast_with_caller` function
 /// for Central, Hybrid or P2p Net.
 pub async fn bind_broadcast_with_caller<M, T, F>(

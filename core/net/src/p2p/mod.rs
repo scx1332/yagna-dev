@@ -81,6 +81,7 @@ use std::time::Duration;
 use anyhow::anyhow;
 use futures::channel::oneshot;
 
+use ya_core_model::net::local::NewNeighbour;
 use ya_service_bus::timeout::IntoTimeoutFuture;
 use ya_service_bus::{typed, RpcEndpoint};
 
@@ -165,5 +166,22 @@ impl Net {
             let _ = tx.send(());
         }
         Ok(())
+    }
+}
+
+/// Tells the neighbours that this node started, as the `hybrid` backend
+/// does: they ask the directory for neighbours again, and their markets send
+/// their offers.
+pub async fn send_bcast_new_neighbour() {
+    let node_id = match crate::service::identities().await {
+        Ok((node_id, _)) => node_id,
+        Err(e) => {
+            log::error!("Error broadcasting new neighbour: {e}");
+            return;
+        }
+    };
+    log::debug!("Broadcasting new neighbour notification.");
+    if let Err(e) = broadcast(node_id, NewNeighbour {}).await {
+        log::error!("Error broadcasting new neighbour: {e}");
     }
 }
