@@ -21,6 +21,8 @@ Taken by the owner on 2026-12-06:
    ya-relay and no migration of the live network.
 4. **The first release is small and solid.** Features that need new protocol
    work are left out or done the simplest correct way.
+5. **Target release: yagna 0.19.0**, if upstream accepts the change. The
+   version number stays at upstream's until the work is proposed there.
 
 ## What the first release contains
 
@@ -62,6 +64,41 @@ closed-network membership, Windows and macOS validation beyond a build.
 5. **Cleanup.** Remove the `hybrid` and `central` backends and
    `ya-relay-client`. `ya-relay-stack` stays: it is the user-space TCP/IP
    stack of the VPN and does not depend on the transport.
+
+## Status
+
+**Stage 1 is done** (2026-12-06). The backend is in `core/net/src/p2p/`,
+compiled with the `p2p-net` feature and selected with `YA_NET_TYPE=p2p`:
+
+```sh
+cargo build --features p2p-net
+YA_NET_TYPE=p2p \
+YA_NET_DIRECTORY_URLS=https://directory.example.org/ \
+YA_NET_RELAY_URLS=https://relay-1.example.org,https://relay-2.example.org \
+yagna service run
+```
+
+`YA_NET_RELAY_CA` names a PEM file with extra root certificates for relays
+(local relays with a self-signed certificate); `YA_NET_P2P_BIND_ADDR` sets the
+UDP bind address.
+
+Placeholders that later stages replace:
+
+* Broadcasts go to peers the node is connected to at that moment (stage 2:
+  neighbours from the directory).
+* A locked default identity fails the start; a new default identity needs a
+  restart (stage 3).
+* Each no-reply push, so each VPN packet, is a stream of its own, and pushes
+  can overtake each other. VPN traffic has not been measured.
+* `yagna net sockets` is not implemented; `status` reports no rates, sessions
+  no age.
+
+Tested: unit tests of `ya-net`, and `core/net/tests/p2p_two_nodes.rs` (two
+backends over a local relay and directory; ignored by default because it
+needs the `iroh-relay` and `golem-p2p` binaries, see the file's header). Two
+yagna daemons on one machine exchanged `yagna net ping`. Not tested: two
+machines, NAT, market, payments, activity, gftp and VPN over the new backend,
+the full yagna test suite.
 
 ## Changes needed in golem-p2p
 
