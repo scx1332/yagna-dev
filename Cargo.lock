@@ -3758,7 +3758,7 @@ dependencies = [
 [[package]]
 name = "golem-p2p"
 version = "0.1.0"
-source = "git+https://github.com/golemfactory/golem-p2p?rev=6459b3199e5da0b069e01ee19bf92f432765f7d3#6459b3199e5da0b069e01ee19bf92f432765f7d3"
+source = "git+https://github.com/golemfactory/golem-p2p?rev=10aa48226bee72ce42ca4229e29e3434c5c91012#10aa48226bee72ce42ca4229e29e3434c5c91012"
 dependencies = [
  "hex",
  "iroh",
