@@ -82,10 +82,47 @@ yagna service run
 (local relays with a self-signed certificate); `YA_NET_P2P_BIND_ADDR` sets the
 UDP bind address.
 
+**Stage 2 is done** (2026-12-06), except the market test suite and goth (see
+below). It needs golem-p2p with the neighbours query (golem-p2p `13baa61` or
+later; the `rev` in `core/net/Cargo.toml` still names `6459b31`). The
+directories have to run with the option on:
+
+```sh
+golem-p2p directory --listen 0.0.0.0:8080 --neighbours
+```
+
+* **Neighbours.** The directory answers `GET /v1/neighbours/0x<id>` with the
+  verified records closest to a node ID: smallest Hamming distance between
+  node IDs, ties to the higher ID, the node itself left out. That is how the
+  ya-relay server (`SessionManager::neighbours`, default `list_mode`) chooses
+  them; its other mode (`split`, public nodes only for nodes without a public
+  address) is not implemented. The directory caps the count at 64.
+* **Broadcasts** (`core/net/src/p2p/neighbours.rs`) follow the relay client of
+  the `hybrid` backend: at most `YA_NET_PUB_BROADCAST_SIZE` (30) nodes if the
+  node's record lists a public address, else `YA_NET_BROADCAST_SIZE` (5);
+  connected peers first, chosen at random, then the closest neighbours. Each
+  node gets the broadcast in a task of its own and is connected to as needed,
+  so one that cannot be reached delays nobody else.
+* **Refresh.** Neighbours are kept for 5 minutes and asked for again after a
+  `NewNeighbour` broadcast arrives. Broadcasts that need them while the
+  directory is being asked wait for that one answer. After a failed query the
+  earlier neighbours are used and the directory is asked again after 30 s. The
+  directory is not asked while there are as many connected peers as the
+  broadcast size.
+* **`ListNeighbours`** (`yagna net list-neighbors`, the healthcheck's
+  relay check) returns the same neighbours, closest first.
+* **`NewNeighbour`.** yagna's start sends it through
+  `ya_net::send_bcast_new_neighbour()`, which picks the backend; the market
+  answers it by broadcasting its offers.
+* **Without the option** the directory answers 403. Calls work as before;
+  broadcasts, and so offers, reach only connected peers; `ListNeighbours`
+  lists those; the node logs one warning.
+
 Placeholders that later stages replace:
 
-* Broadcasts go to peers the node is connected to at that moment (stage 2:
-  neighbours from the directory).
+* A node has a "public address" for the broadcast size if its record lists
+  one. Unlike the relay server's check, that does not prove the address is
+  reachable, so most nodes will send to 30.
 * A locked default identity fails the start; a new default identity needs a
   restart (stage 3).
 * Each no-reply push, so each VPN packet, is a stream of its own, and pushes
@@ -93,12 +130,17 @@ Placeholders that later stages replace:
 * `yagna net sockets` is not implemented; `status` reports no rates, sessions
   no age.
 
-Tested: unit tests of `ya-net`, and `core/net/tests/p2p_two_nodes.rs` (two
-backends over a local relay and directory; ignored by default because it
-needs the `iroh-relay` and `golem-p2p` binaries, see the file's header). Two
-yagna daemons on one machine exchanged `yagna net ping`. Not tested: two
-machines, NAT, market, payments, activity, gftp and VPN over the new backend,
-the full yagna test suite.
+Tested: unit tests of `ya-net`, and `core/net/tests/p2p_two_nodes.rs`, ignored
+by default because it needs the `iroh-relay` and `golem-p2p` binaries (see the
+file's header). Its two-node test runs a directory without neighbours; its
+three-node test checks that a node broadcasts to directory neighbours it never
+contacted. Two yagna daemons on one machine exchanged `yagna net ping`. Three
+yagna daemons on one machine, with a local relay and a directory with
+neighbours: an offer published on one became a proposal on the other two
+about 5 s later (the market's broadcast delay); with the option off it did
+not, and each daemon logged one warning. Not tested: two machines, NAT, the
+market test suite (it runs on a mock net in one process), goth, payments,
+activity, gftp and VPN over the new backend, the full yagna test suite.
 
 ## Changes needed in golem-p2p
 
@@ -106,9 +148,10 @@ In priority order, for the first release:
 
 1. Close idle connections and evict when the table is full. Today live peers
    stay connected forever and incoming connections are refused at 1024.
-2. Neighbours query in the directory, as an option that is off by default
-   (the directory then answers lookups by node ID only, as today), a matching
-   client method, and a larger limit for directory responses.
+2. Done (golem-p2p `13baa61`): neighbours query in the directory, an option
+   that is off by default (`directory --neighbours`), `Discovery::neighbours`
+   in the client, and a larger response limit (64 records) for that query
+   only.
 3. Directory behind TLS, rate limiting per client.
 4. Configurable limits: concurrent streams per connection (256), queue of
    incoming streams (256), connection cap. A public stream type that cancels
@@ -131,8 +174,15 @@ golem-p2p on 2026-12-06. Verify before building on them.
 * The `central` backend serves all three channels over one reliable
   connection (`core/net/src/central/service.rs`), so services do not depend on
   the unreliable channel being unreliable.
-* Outside `core/net`, only the market depends on the backend type
-  (`is_hybrid_net()` in `core/market/src/protocol/discovery.rs`).
+* Outside `core/net`, the market depends on the backend type
+  (`is_hybrid_net()` in `core/market/src/protocol/discovery.rs`, true for the
+  new backend too). Other dependencies on the hybrid backend's neighbourhood:
+  yagna's start called `ya_net::hybrid::send_bcast_new_neighbour()` directly
+  (`core/serv/src/main.rs`, now `ya_net::send_bcast_new_neighbour()`); the
+  market binds `NewNeighbour` and broadcasts its offers when it arrives
+  (`core/market/src/matcher.rs`); the healthcheck sends `ListNeighbours` and
+  fails if it fails (`core/healthcheck/src/service/rest.rs`). A payment
+  example and the test framework's mock net use `ya_net::hybrid` directly.
 * The hybrid backend runs on its own thread with its own actix system
   (`core/net/src/hybrid/service.rs`); the new backend can start its tokio
   runtime the same way.
