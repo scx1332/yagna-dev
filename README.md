@@ -1,3 +1,9 @@
+> **This is a work fork.** `scx1332/yagna-dev` is used only to replace yagna's
+> ya-relay networking with [golem-p2p](https://github.com/golemfactory/golem-p2p).
+> The work happens on the `golem-p2p` branch; `main` mirrors
+> `golemfactory/yagna`. See [docs/golem-p2p-integration.md](docs/golem-p2p-integration.md).
+> For yagna itself, go to [golemfactory/yagna](https://github.com/golemfactory/yagna).
+
 ## Golem
 
 Official Rust implementation of Golem. Golem is a network of nodes that implement the Golem Network protocol. We provide the default implementation of such a node in the form of the Golem daemon, Yagna.
