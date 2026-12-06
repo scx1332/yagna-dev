@@ -25,11 +25,13 @@ pub enum NetType {
     ///  This is only temporary for transition period, to make this PR as small as possible.
     #[cfg_attr(feature = "central-net", default)]
     Central,
-    #[cfg_attr(not(feature = "central-net"), default)]
+    #[cfg_attr(not(any(feature = "central-net", feature = "p2p-net")), default)]
     Hybrid,
     /// golem-p2p (iroh) backend, see `docs/golem-p2p-integration.md`.
     /// Nodes on it form a network of their own, separate from `hybrid`.
+    /// The default net when compiled in (unless `central-net` is set).
     #[cfg(feature = "p2p-net")]
+    #[cfg_attr(not(feature = "central-net"), default)]
     P2p,
 }
 
@@ -90,5 +92,24 @@ impl Config {
         // Empty command line arguments, because we want to use ENV fallback
         // or default values if ENV variables are not set.
         Config::from_iter_safe(&[""])
+    }
+}
+
+#[cfg(test)]
+mod default_net_tests {
+    use super::NetType;
+
+    #[cfg(all(feature = "p2p-net", not(feature = "central-net")))]
+    #[test]
+    fn p2p_is_the_default_net_when_compiled_in() {
+        assert_eq!(NetType::default(), NetType::P2p);
+        let name: &'static str = NetType::default().into();
+        assert_eq!(name, "p2p");
+    }
+
+    #[cfg(not(any(feature = "p2p-net", feature = "central-net")))]
+    #[test]
+    fn hybrid_is_the_default_net_without_p2p() {
+        assert_eq!(NetType::default(), NetType::Hybrid);
     }
 }

@@ -21,8 +21,10 @@ Taken by the owner on 2026-12-06:
    ya-relay and no migration of the live network.
 4. **The first release is small and solid.** Features that need new protocol
    work are left out or done the simplest correct way.
-5. **Target release: yagna 0.19.0**, if upstream accepts the change. The
-   version number stays at upstream's until the work is proposed there.
+5. **Release: yagna 0.19.0.** The fork carries that version. The `p2p-net`
+   feature is on by default and `p2p` is the default `YA_NET_TYPE`: a 0.19.0
+   node joins the new network unless told otherwise. Release builds are
+   Linux only for now (no Windows, macOS or Debian packages).
 
 ## What the first release contains
 
@@ -68,11 +70,11 @@ closed-network membership, Windows and macOS validation beyond a build.
 ## Status
 
 **Stage 1 is done** (2026-12-06). The backend is in `core/net/src/p2p/`,
-compiled with the `p2p-net` feature and selected with `YA_NET_TYPE=p2p`:
+compiled with the `p2p-net` feature (on by default) and selected with
+`YA_NET_TYPE=p2p` (the default):
 
 ```sh
-cargo build --features p2p-net
-YA_NET_TYPE=p2p \
+cargo build
 YA_NET_DIRECTORY_URLS=https://directory.example.org/ \
 YA_NET_RELAY_URLS=https://relay-1.example.org,https://relay-2.example.org \
 yagna service run
