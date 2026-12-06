@@ -542,11 +542,15 @@ impl ServiceCommand {
                 let is_rust_log_default =
                     env::var("RUST_LOG").map(|s| s.is_empty()).unwrap_or(true);
                 // workaround to silence middleware logger by default
-                // to enable it explicitly set RUST_LOG=info or more verbose
+                // to enable it explicitly set RUST_LOG=info or more verbose.
+                // Dependencies' tracing spans (iroh in the p2p net: per packet)
+                // reach the log at their level: as `iroh` if the span has
+                // fields, as `tracing::span` if not.
                 env::set_var(
                     "RUST_LOG",
                     env::var("RUST_LOG").unwrap_or_else(|_| {
-                        "info,actix_web::middleware::logger=warn,sqlx=warn".to_string()
+                        "info,actix_web::middleware::logger=warn,sqlx=warn,iroh=warn,tracing::span=warn"
+                            .to_string()
                     }),
                 );
                 if env::var("YAGNA_TRACE_DB_LOCKS") == Ok("1".to_string()) {
