@@ -27,6 +27,25 @@ pub enum NetType {
     Central,
     #[cfg_attr(not(feature = "central-net"), default)]
     Hybrid,
+    /// golem-p2p (iroh) backend, see `docs/golem-p2p-integration.md`.
+    /// Nodes on it form a network of their own, separate from `hybrid`.
+    #[cfg(feature = "p2p-net")]
+    P2p,
+}
+
+impl NetType {
+    /// Whether a broadcast reaches only a part of the network (the node's
+    /// neighbourhood) rather than every node, so that services that want a
+    /// message to spread must re-broadcast what they receive. True for
+    /// `hybrid` and `p2p`; the `central` net delivers a broadcast to all nodes.
+    pub fn has_neighbourhood_broadcast(&self) -> bool {
+        match self {
+            NetType::Central => false,
+            NetType::Hybrid => true,
+            #[cfg(feature = "p2p-net")]
+            NetType::P2p => true,
+        }
+    }
 }
 
 #[derive(StructOpt, Clone)]
@@ -36,6 +55,24 @@ pub struct Config {
     pub net_type: NetType,
     #[structopt(env = "YA_NET_RELAY_HOST")]
     pub host: Option<String>,
+    /// `p2p` net: relay servers (https URLs, comma separated).
+    #[cfg(feature = "p2p-net")]
+    #[structopt(long, env = "YA_NET_RELAY_URLS", use_delimiter = true)]
+    pub relay_urls: Vec<Url>,
+    /// `p2p` net: node record directories (URLs, comma separated).
+    #[cfg(feature = "p2p-net")]
+    #[structopt(long, env = "YA_NET_DIRECTORY_URLS", use_delimiter = true)]
+    pub directory_urls: Vec<Url>,
+    /// `p2p` net: PEM file with extra trusted certificates for relays, for
+    /// relays with a self-signed or private-CA certificate.
+    #[cfg(feature = "p2p-net")]
+    #[structopt(long, env = "YA_NET_RELAY_CA")]
+    pub relay_ca: Option<std::path::PathBuf>,
+    /// `p2p` net: local UDP address to bind. Default: all interfaces, IPv4
+    /// and IPv6, a random port.
+    #[cfg(feature = "p2p-net")]
+    #[structopt(long, env = "YA_NET_P2P_BIND_ADDR")]
+    pub p2p_bind_addr: Option<std::net::SocketAddr>,
     #[structopt(env = "YA_NET_BIND_URL", default_value = "udp://0.0.0.0:11500")]
     pub bind_url: Url,
     #[structopt(env = "YA_NET_BROADCAST_SIZE", default_value = "5")]

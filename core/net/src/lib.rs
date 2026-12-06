@@ -8,6 +8,8 @@ pub use service::{bind_broadcast_with_caller, broadcast, Net};
 mod bcast;
 pub mod central;
 pub mod hybrid;
+#[cfg(feature = "p2p-net")]
+pub mod p2p;
 mod service;
 
 mod cli;

@@ -12245,6 +12245,7 @@ dependencies = [
  "prost 0.10.4",
  "rand 0.7.3",
  "regex",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "structopt",

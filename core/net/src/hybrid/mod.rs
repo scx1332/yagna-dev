@@ -1,6 +1,6 @@
 mod api;
 pub(crate) mod cli;
-mod codec;
+pub(crate) mod codec;
 mod crypto;
 mod rest_api;
 mod service;

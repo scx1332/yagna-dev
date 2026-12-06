@@ -28,8 +28,8 @@ pub(crate) async fn identities() -> anyhow::Result<(NodeId, Vec<NodeId>)> {
     Ok((default_id, ids))
 }
 
-/// Both Hybrid and Central Net implementation. Only one of them is initialized.
-/// TODO: Remove after transitioning to Hybrid Net.
+/// The Net service: one of the Central, Hybrid and (with the `p2p-net`
+/// feature) P2p implementations, chosen by `YA_NET_TYPE` at start.
 pub struct Net;
 
 lazy_static::lazy_static! {
@@ -54,6 +54,8 @@ impl Net {
                 crate::central::Net::gsb(ctx, config).await
             }
             NetType::Hybrid => crate::hybrid::Net::gsb(ctx, config).await,
+            #[cfg(feature = "p2p-net")]
+            NetType::P2p => crate::p2p::Net::gsb(ctx, config).await,
         }
     }
 
@@ -62,6 +64,8 @@ impl Net {
         match net_type {
             NetType::Central => crate::central::web_scope(),
             NetType::Hybrid => crate::hybrid::web_scope(),
+            #[cfg(feature = "p2p-net")]
+            NetType::P2p => crate::p2p::web_scope(),
         }
     }
 
@@ -75,12 +79,14 @@ impl Net {
         match &config.net_type {
             NetType::Central => Ok(()),
             NetType::Hybrid => crate::hybrid::Net::shutdown().await,
+            #[cfg(feature = "p2p-net")]
+            NetType::P2p => crate::p2p::Net::shutdown().await,
         }
     }
 }
 
 /// Chooses one of implementations of `broadcast` function
-/// for Hybrid Net or for Central Net.
+/// for Central, Hybrid or P2p Net.
 pub async fn broadcast<M, S>(
     caller: S,
     message: M,
@@ -99,11 +105,13 @@ where
     match net_type {
         NetType::Central => crate::central::broadcast(caller, message).await,
         NetType::Hybrid => crate::hybrid::broadcast(caller, message).await,
+        #[cfg(feature = "p2p-net")]
+        NetType::P2p => crate::p2p::broadcast(caller, message).await,
     }
 }
 
 /// Chooses one of implementations of `bind_broadcast_with_caller` function
-/// for Hybrid Net or for Central Net.
+/// for Central, Hybrid or P2p Net.
 pub async fn bind_broadcast_with_caller<M, T, F>(
     broadcast_address: &str,
     handler: F,
@@ -126,5 +134,7 @@ where
         NetType::Hybrid => {
             crate::hybrid::bind_broadcast_with_caller(broadcast_address, handler).await
         }
+        #[cfg(feature = "p2p-net")]
+        NetType::P2p => crate::p2p::bind_broadcast_with_caller(broadcast_address, handler).await,
     }
 }

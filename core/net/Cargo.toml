@@ -10,7 +10,13 @@ service = []
 # Temporary to make goth integration tests work
 central-net = []
 # golem-p2p backend (docs/golem-p2p-integration.md)
-p2p-net = ["dep:golem-p2p"]
+p2p-net = [
+    "dep:golem-p2p",
+    "dep:rustls-pki-types",
+    "tokio/macros",
+    "tokio/rt-multi-thread",
+    "tokio/sync",
+]
 encryption = ["ya-relay-client/encryption"]
 encryption-strict = ["encryption", "ya-relay-client/encryption-strict"]
 packet-trace-enable = [
@@ -23,6 +29,8 @@ ya-core-model = { workspace = true, features = ["net", "identity"] }
 
 ya-relay-client = { workspace = true }
 golem-p2p = { git = "https://github.com/golemfactory/golem-p2p", rev = "6459b3199e5da0b069e01ee19bf92f432765f7d3", optional = true }
+# PEM parsing of YA_NET_RELAY_CA (already in the tree through rustls)
+rustls-pki-types = { version = "1", features = ["std"], optional = true }
 
 ya-sb-proto = { workspace = true }
 ya-sb-util = { workspace = true }
