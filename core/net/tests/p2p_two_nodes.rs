@@ -1,5 +1,8 @@
-//! Two `p2p` net backends exchanging GSB calls over golem-p2p, through a
-//! relay and a directory on 127.0.0.1.
+//! `p2p` net backends over golem-p2p, through a relay and a directory on
+//! 127.0.0.1: two nodes exchanging GSB calls ([`two_nodes_over_golem_p2p`],
+//! with a directory that does not answer neighbour queries), and three nodes
+//! where a broadcast reaches the directory neighbours of the sender
+//! ([`broadcast_to_directory_neighbours`]).
 //!
 //! Needs the `p2p-net` feature, `openssl` on the `PATH`, and two programs
 //! given by environment variables:
@@ -15,18 +18,20 @@
 //! ```
 //!
 //! The GSB router of a process is global, so each node runs in a process of
-//! its own: the test runs this test binary again as two node processes
+//! its own: the tests run this test binary again as node processes
 //! ([`node_process`]), each with its own GSB router, a fake identity
 //! service with two unlocked identities, and the same test services.
 
 #![cfg(feature = "p2p-net")]
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,7 +39,9 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use ya_core_model::identity;
-use ya_core_model::net::local::{self as net_local, BroadcastMessage, SendBroadcastMessage};
+use ya_core_model::net::local::{
+    self as net_local, BroadcastMessage, NewNeighbour, SendBroadcastMessage,
+};
 use ya_core_model::NodeId;
 use ya_service_bus::{typed as bus, Error, RpcEndpoint, RpcMessage, RpcStreamMessage};
 
@@ -116,7 +123,8 @@ impl BroadcastMessage for Hello {
     const TOPIC: &'static str = "ya-net-p2p-test-hello";
 }
 
-/// The test services, under `/public/test` on both nodes.
+/// The test services, under `/public/test` on every node. Broadcasts are
+/// also printed, as `SEEN <caller> <what>`.
 async fn bind_test_services() {
     let seen: Arc<Mutex<Vec<(String, String)>>> = Default::default();
 
@@ -147,14 +155,23 @@ async fn bind_test_services() {
     ya_net::bind_broadcast_with_caller(
         "/local/test/hello",
         move |caller: String, msg: SendBroadcastMessage<Hello>| {
-            s.lock()
-                .unwrap()
-                .push((caller, format!("hello {}", msg.body().0)));
+            let what = format!("hello {}", msg.body().0);
+            println!("SEEN {caller} {what}");
+            s.lock().unwrap().push((caller, what));
             async { Ok(()) }
         },
     )
     .await
     .expect("broadcast handler");
+    ya_net::bind_broadcast_with_caller(
+        "/local/test/new-neighbour",
+        move |caller: String, _: SendBroadcastMessage<NewNeighbour>| {
+            println!("SEEN {caller} new-neighbour");
+            async { Ok(()) }
+        },
+    )
+    .await
+    .expect("new neighbour handler");
 }
 
 struct Keys {
@@ -221,9 +238,9 @@ fn bind_identity_service() -> Keys {
     keys
 }
 
-/// One node; run by [`two_nodes_over_golem_p2p`], does nothing otherwise.
+/// One node; run by the tests below, does nothing otherwise.
 #[test]
-#[ignore = "a node process of two_nodes_over_golem_p2p"]
+#[ignore = "a node process of the tests below"]
 fn node_process() {
     let role = match std::env::var("YA_NET_TEST_ROLE") {
         Ok(role) => role,
@@ -245,18 +262,36 @@ fn node_process() {
                 futures::future::pending::<()>().await;
             }
             "client" => {
-                let peer = std::env::var("YA_NET_TEST_PEER").expect("YA_NET_TEST_PEER");
-                let mut ids = peer.split(' ').map(|id| id.parse::<NodeId>().unwrap());
-                let server = Keys {
-                    default: ids.next().unwrap(),
-                    alias: ids.next().unwrap(),
-                };
+                let server = peer_keys().remove(0);
                 run_client(keys, server).await;
                 println!("CLIENT DONE");
+            }
+            "broadcaster" => {
+                println!("READY {} {}", keys.default, keys.alias);
+                run_broadcaster(keys, peer_keys()).await;
+                println!("BROADCASTER DONE");
+                // The broadcasts are sent from tasks of the net: keep going.
+                futures::future::pending::<()>().await;
             }
             role => panic!("unknown role {}", role),
         }
     });
+}
+
+/// The identities of the other nodes: `YA_NET_TEST_PEER`, the `READY`
+/// lines of their processes, `default alias` per node.
+fn peer_keys() -> Vec<Keys> {
+    let peers = std::env::var("YA_NET_TEST_PEER").expect("YA_NET_TEST_PEER");
+    let ids: Vec<NodeId> = peers
+        .split_whitespace()
+        .map(|id| id.parse().unwrap())
+        .collect();
+    ids.chunks(2)
+        .map(|pair| Keys {
+            default: pair[0],
+            alias: pair[1],
+        })
+        .collect()
 }
 
 async fn within<T>(what: &str, f: impl Future<Output = T>) -> T {
@@ -424,7 +459,8 @@ async fn run_client(me: Keys, server: Keys) {
     )
     .await;
 
-    // Broadcast (stage 1: to connected peers).
+    // Broadcast: this directory does not answer neighbour queries, so it
+    // goes to the peers we are connected to.
     within(
         "broadcast",
         ya_net::broadcast(me.default, Hello("world".into())),
@@ -475,6 +511,7 @@ async fn run_client(me: Keys, server: Keys) {
     assert!(pings
         .iter()
         .any(|p| p.node_id == s && p.tcp_ping.is_some() && p.udp_ping.is_some()));
+    // Without neighbours from the directory: the connected peers.
     let neighbours = within(
         "ListNeighbours",
         local.send(net_local::ListNeighbours { size: 8 }),
@@ -519,6 +556,61 @@ async fn run_client(me: Keys, server: Keys) {
     assert!(after.is_err(), "unary after Shutdown: {:?}", after);
 }
 
+/// Hamming distance between node IDs, as the directory measures it.
+fn distance(a: NodeId, b: NodeId) -> u32 {
+    a.into_array()
+        .iter()
+        .zip(b.into_array().iter())
+        .map(|(x, y)| (x ^ y).count_ones())
+        .sum()
+}
+
+/// Node A: its neighbours are the other nodes, closest first; a broadcast
+/// reaches them although A has not contacted them, and so does `NewNeighbour`.
+/// The test checks what the others print.
+async fn run_broadcaster(me: Keys, peers: Vec<Keys>) {
+    // A node is as close as the closest of its identities; ties go to the
+    // higher node ID.
+    let mut expected: Vec<_> = peers
+        .iter()
+        .map(|p| {
+            let key = [p.default, p.alias]
+                .iter()
+                .map(|id| (distance(me.default, *id), Reverse(id.into_array())))
+                .min()
+                .unwrap();
+            (key, p.default)
+        })
+        .collect();
+    expected.sort_by_key(|(key, _)| *key);
+    let expected: Vec<NodeId> = expected.into_iter().map(|(_, id)| id).collect();
+
+    let local = bus::service(net_local::BUS_ID);
+    let neighbours = within(
+        "ListNeighbours",
+        local.send(net_local::ListNeighbours { size: 8 }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(neighbours, expected);
+    let sessions = within("Sessions", local.send(net_local::Sessions {}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sessions.is_empty(), "already connected: {:?}", sessions);
+
+    within(
+        "broadcast",
+        ya_net::broadcast(me.default, Hello("neighbours".into())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    println!("BROADCAST SENT");
+    within("NewNeighbour", ya_net::send_bcast_new_neighbour()).await;
+}
+
 /// A child process, killed when dropped. Its output goes to stderr with a
 /// prefix; its stdout lines also go to a channel.
 struct Proc {
@@ -542,7 +634,7 @@ impl Proc {
     }
 
     /// Waits for a stdout line that `f` accepts.
-    fn wait_line<T>(&self, timeout: Duration, f: impl Fn(&str) -> Option<T>) -> T {
+    fn wait_line<T>(&self, timeout: Duration, mut f: impl FnMut(&str) -> Option<T>) -> T {
         let deadline = Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -594,8 +686,15 @@ fn forward(name: &'static str, out: impl Read + Send + 'static, tx: Option<mpsc:
 struct TempDir(PathBuf);
 
 impl TempDir {
+    /// A directory of its own for each test: the tests of this file run in
+    /// one process, in parallel.
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("ya-net-p2p-test-{}", std::process::id()));
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ya-net-p2p-test-{}-{}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         TempDir(path)
@@ -654,76 +753,143 @@ fn self_signed_cert(cert: &Path, key: &Path) {
     assert!(status.success(), "openssl: {}", status);
 }
 
-#[test]
-#[ignore = "needs iroh-relay, the golem-p2p CLI and openssl, see the module docs"]
-fn two_nodes_over_golem_p2p() {
-    let relay_bin = program("YA_NET_TEST_IROH_RELAY");
-    let p2p_bin = program("YA_NET_TEST_GOLEM_P2P");
-    let dir = TempDir::new();
+/// A relay and a directory on 127.0.0.1, and the node processes' settings
+/// to use them.
+struct TestNet {
+    relay_addr: SocketAddr,
+    cert: PathBuf,
+    directory_url: String,
+    _relay: Proc,
+    _directory: Proc,
+    dir: TempDir,
+}
 
-    // The relay: https with a self-signed certificate for 127.0.0.1.
-    let (cert, key) = (dir.join("relay.crt"), dir.join("relay.key"));
-    self_signed_cert(&cert, &key);
-    let relay_addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
-    let config = dir.join("relay.toml");
-    std::fs::write(
-        &config,
-        format!(
-            "http_bind_addr = \"127.0.0.1:0\"\n\
-             enable_metrics = false\n\
-             enable_quic_addr_discovery = false\n\
-             [tls]\n\
-             https_bind_addr = \"{relay_addr}\"\n\
-             cert_mode = \"Manual\"\n\
-             manual_cert_path = \"{}\"\n\
-             manual_key_path = \"{}\"\n",
-            cert.display(),
-            key.display()
-        ),
-    )
-    .unwrap();
-    let _relay = Proc::spawn(
-        "relay",
-        Command::new(relay_bin).arg("--config-path").arg(&config),
-    );
-    wait_for_port(relay_addr, Duration::from_secs(20));
+impl TestNet {
+    /// `neighbours`: whether the directory answers neighbour queries.
+    fn start(neighbours: bool) -> Self {
+        let relay_bin = program("YA_NET_TEST_IROH_RELAY");
+        let p2p_bin = program("YA_NET_TEST_GOLEM_P2P");
+        let dir = TempDir::new();
 
-    let directory = Proc::spawn(
-        "directory",
-        Command::new(p2p_bin).args(["directory", "--listen", "127.0.0.1:0"]),
-    );
-    let directory_url = directory.wait_line(Duration::from_secs(20), |line| {
-        line.strip_prefix("directory listening on ")
-            .map(str::to_string)
-    });
+        // The relay: https with a self-signed certificate for 127.0.0.1.
+        let (cert, key) = (dir.join("relay.crt"), dir.join("relay.key"));
+        self_signed_cert(&cert, &key);
+        let relay_addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let config = dir.join("relay.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "http_bind_addr = \"127.0.0.1:0\"\n\
+                 enable_metrics = false\n\
+                 enable_quic_addr_discovery = false\n\
+                 [tls]\n\
+                 https_bind_addr = \"{relay_addr}\"\n\
+                 cert_mode = \"Manual\"\n\
+                 manual_cert_path = \"{}\"\n\
+                 manual_key_path = \"{}\"\n",
+                cert.display(),
+                key.display()
+            ),
+        )
+        .unwrap();
+        let relay = Proc::spawn(
+            "relay",
+            Command::new(relay_bin).arg("--config-path").arg(&config),
+        );
+        wait_for_port(relay_addr, Duration::from_secs(20));
 
-    let node = |role: &str| {
+        let mut cmd = Command::new(p2p_bin);
+        cmd.args(["directory", "--listen", "127.0.0.1:0"]);
+        if neighbours {
+            cmd.arg("--neighbours");
+        }
+        let directory = Proc::spawn("directory", &mut cmd);
+        let directory_url = directory.wait_line(Duration::from_secs(20), |line| {
+            line.strip_prefix("directory listening on ")
+                .map(str::to_string)
+        });
+
+        TestNet {
+            relay_addr,
+            cert,
+            directory_url,
+            _relay: relay,
+            _directory: directory,
+            dir,
+        }
+    }
+
+    /// A node process `name` (also the name of its GSB socket) in `role`.
+    fn node(&self, name: &str, role: &str) -> Command {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args(["node_process", "--exact", "--ignored", "--nocapture"])
             .env("YA_NET_TEST_ROLE", role)
             .env(
                 "GSB_URL",
-                format!("unix:{}", dir.join(&format!("{role}.sock")).display()),
+                format!("unix:{}", self.dir.join(&format!("{name}.sock")).display()),
             )
             .env("YA_NET_TYPE", "p2p")
-            .env("YA_NET_RELAY_URLS", format!("https://{relay_addr}"))
-            .env("YA_NET_RELAY_CA", &cert)
-            .env("YA_NET_DIRECTORY_URLS", &directory_url)
+            .env("YA_NET_RELAY_URLS", format!("https://{}", self.relay_addr))
+            .env("YA_NET_RELAY_CA", &self.cert)
+            .env("YA_NET_DIRECTORY_URLS", &self.directory_url)
             .env("YA_NET_P2P_BIND_ADDR", "127.0.0.1:0");
         cmd
-    };
+    }
+}
 
-    let server = Proc::spawn("server", &mut node("server"));
-    let server_ids = server.wait_line(Duration::from_secs(60), |line| {
+fn ready(node: &Proc) -> String {
+    node.wait_line(Duration::from_secs(60), |line| {
         line.strip_prefix("READY ").map(str::to_string)
-    });
+    })
+}
+
+#[test]
+#[ignore = "needs iroh-relay, the golem-p2p CLI and openssl, see the module docs"]
+fn two_nodes_over_golem_p2p() {
+    let net = TestNet::start(false);
+    let server = Proc::spawn("server", &mut net.node("server", "server"));
+    let server_ids = ready(&server);
     let mut client = Proc::spawn(
         "client",
-        node("client").env("YA_NET_TEST_PEER", &server_ids),
+        net.node("client", "client")
+            .env("YA_NET_TEST_PEER", &server_ids),
     );
     let status = client.wait(Duration::from_secs(300));
     assert!(status.success(), "client: {}", status);
     client.wait_line(Duration::from_secs(1), |line| {
         (line == "CLIENT DONE").then_some(())
     });
+}
+
+/// Nodes B and C start; A, which has contacted neither, broadcasts. Both get
+/// it, because the directory returns them as A's neighbours.
+#[test]
+#[ignore = "needs iroh-relay, the golem-p2p CLI and openssl, see the module docs"]
+fn broadcast_to_directory_neighbours() {
+    let net = TestNet::start(true);
+    let b = Proc::spawn("b", &mut net.node("b", "server"));
+    let c = Proc::spawn("c", &mut net.node("c", "server"));
+    let peers = format!("{} {}", ready(&b), ready(&c));
+    let a = Proc::spawn(
+        "a",
+        net.node("a", "broadcaster").env("YA_NET_TEST_PEER", &peers),
+    );
+    let a_id = a.wait_line(Duration::from_secs(60), |line| {
+        line.strip_prefix("READY ")
+            .map(|ids| ids.split(' ').next().unwrap().to_string())
+    });
+    a.wait_line(Duration::from_secs(120), |line| {
+        (line == "BROADCASTER DONE").then_some(())
+    });
+    for node in [&b, &c] {
+        // In any order: every broadcast is a stream of its own.
+        let mut missing: HashSet<String> = ["hello neighbours", "new-neighbour"]
+            .iter()
+            .map(|what| format!("SEEN {a_id} {what}"))
+            .collect();
+        node.wait_line(Duration::from_secs(30), |line| {
+            missing.remove(line);
+            missing.is_empty().then_some(())
+        });
+    }
 }
