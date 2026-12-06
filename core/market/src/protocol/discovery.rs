@@ -122,8 +122,11 @@ impl Discovery {
         self.is_hybrid_net()
     }
 
+    /// Whether broadcasts reach only the node's neighbourhood (`hybrid` and
+    /// `p2p` nets), so that offers must be re-broadcast to spread, rather
+    /// than every node (`central`).
     pub fn is_hybrid_net(&self) -> bool {
-        self.inner.net_type == net::NetType::Hybrid
+        self.inner.net_type.has_neighbourhood_broadcast()
     }
 
     pub async fn get_last_bcast_ts(&self) -> DateTime<Utc> {
