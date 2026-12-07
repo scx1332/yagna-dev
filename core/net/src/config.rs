@@ -60,13 +60,24 @@ pub struct Config {
     /// `p2p` net: relay servers (https URLs, comma separated). A URL may be
     /// followed by `quic=PORT` or `quic=off`, as in golem-p2p's `--relay`:
     /// the UDP port of the relay's QUIC address discovery, or none. Without
-    /// it, iroh's default port 7842.
+    /// it, iroh's default port 7842. Default: the relay of the dev testnet.
     #[cfg(feature = "p2p-net")]
-    #[structopt(long, env = "YA_NET_RELAY_URLS", use_delimiter = true)]
+    #[structopt(
+        long,
+        env = "YA_NET_RELAY_URLS",
+        use_delimiter = true,
+        default_value = DEV_TESTNET_RELAY_URLS
+    )]
     pub relay_urls: Vec<RelayUrlItem>,
-    /// `p2p` net: node record directories (URLs, comma separated).
+    /// `p2p` net: node record directories (URLs, comma separated). Default:
+    /// the directory of the dev testnet.
     #[cfg(feature = "p2p-net")]
-    #[structopt(long, env = "YA_NET_DIRECTORY_URLS", use_delimiter = true)]
+    #[structopt(
+        long,
+        env = "YA_NET_DIRECTORY_URLS",
+        use_delimiter = true,
+        default_value = DEV_TESTNET_DIRECTORY_URLS
+    )]
     pub directory_urls: Vec<Url>,
     /// `p2p` net: PEM file with extra trusted certificates for relays, for
     /// relays with a self-signed or private-CA certificate.
@@ -89,6 +100,16 @@ pub struct Config {
     #[structopt(env = "YA_NET_SESSION_REQUEST_TIMEOUT", parse(try_from_str = humantime::parse_duration), default_value = "3s")]
     pub session_request_timeout: Duration,
 }
+
+/// Relay of the dev testnet, the default of `YA_NET_RELAY_URLS` while the
+/// p2p net is in development. To be replaced before a public release.
+#[cfg(feature = "p2p-net")]
+pub const DEV_TESTNET_RELAY_URLS: &str = "https://relay.golemdev.arkiv-global.net:8443";
+
+/// Directory of the dev testnet, the default of `YA_NET_DIRECTORY_URLS`
+/// while the p2p net is in development.
+#[cfg(feature = "p2p-net")]
+pub const DEV_TESTNET_DIRECTORY_URLS: &str = "http://directory.golemdev.arkiv-global.net:8090/";
 
 /// One comma-separated item of `YA_NET_RELAY_URLS`: a relay URL, or the
 /// QUIC address discovery port of the relay URL before it (`quic=PORT`;
@@ -150,6 +171,32 @@ mod relay_url_tests {
                 RelayUrlItem::QuicPort(None),
             ]
         );
+    }
+
+    #[test]
+    fn dev_testnet_defaults_parse() {
+        use super::{DEV_TESTNET_DIRECTORY_URLS, DEV_TESTNET_RELAY_URLS};
+        for item in DEV_TESTNET_RELAY_URLS.split(',') {
+            item.parse::<RelayUrlItem>().unwrap();
+        }
+        for item in DEV_TESTNET_DIRECTORY_URLS.split(',') {
+            item.parse::<url::Url>().unwrap();
+        }
+        // The command line still replaces the defaults.
+        let config = Config::from_iter_safe([
+            "",
+            "--relay-urls",
+            "https://a.example",
+            "--directory-urls",
+            "http://d.example/",
+        ])
+        .unwrap();
+        assert_eq!(
+            config.relay_urls,
+            vec![RelayUrlItem::Url("https://a.example".parse().unwrap())]
+        );
+        assert_eq!(config.directory_urls.len(), 1);
+        assert_eq!(config.directory_urls[0].as_str(), "http://d.example/");
     }
 
     #[test]

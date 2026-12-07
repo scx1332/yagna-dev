@@ -75,6 +75,15 @@ compiled with the `p2p-net` feature (on by default) and selected with
 
 ```sh
 cargo build
+yagna service run
+```
+
+While the p2p net is in development the defaults point at the dev testnet:
+`YA_NET_RELAY_URLS=https://relay.golemdev.arkiv-global.net:8443` and
+`YA_NET_DIRECTORY_URLS=http://directory.golemdev.arkiv-global.net:8090/`
+(`DEV_TESTNET_*` in `core/net/src/config.rs`). Another network:
+
+```sh
 YA_NET_DIRECTORY_URLS=https://directory.example.org/ \
 YA_NET_RELAY_URLS=https://relay-1.example.org,https://relay-2.example.org \
 yagna service run
@@ -191,8 +200,9 @@ Found, not changed (each is a choice, not a slip):
 * Idle traffic is higher than on `hybrid` (about 600 B/s against 40 B/s for a
   node with 3 peers): a relay path is kept alive next to every direct
   connection, and address discovery repeats every 25 s.
-* There are no default relay or directory URLs yet, so a node without
-  `YA_NET_DIRECTORY_URLS` does not start (stage 3).
+* The default relay and directory are those of the dev testnet (one relay,
+  one directory with records in memory); they have to be replaced before a
+  public release.
 
 Not tested: payments, a provider running tasks, VPN, goth.
 
