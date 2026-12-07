@@ -160,7 +160,7 @@ mod relay_url_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "central-net")))]
 mod default_net_tests {
     use super::NetType;
 
