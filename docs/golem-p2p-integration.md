@@ -153,6 +153,49 @@ not, and each daemon logged one warning. Not tested: two machines, NAT, the
 market test suite (it runs on a mock net in one process), goth, payments,
 activity, gftp and VPN over the new backend, the full yagna test suite.
 
+## Two-machine test, 2026-12-07
+
+Release `pre-rel-v0.19.0-p2p1` between a node with a public address and a
+node behind a port-restricted NAT, next to the same binary on `hybrid` with a
+ya-relay server of its own. Round trip between the hosts: 34 to 37 ms.
+
+| | p2p | hybrid |
+|---|---|---|
+| Path between the two nodes | relayed; direct with the relay's QUIC port set, when the node behind NAT sends first | relayed |
+| GSB call, median | 34 to 38 ms | 38 ms |
+| gftp, 1 GB | 12 to 13 MiB/s (gftp's own window limit) | 3 MiB/s |
+| 1000 concurrent calls | about 3000 calls/s | 4700 to 7900 calls/s |
+| Offer to proposal | 4.5 to 5.2 s | 4.6 to 5.5 s |
+| Call to a peer killed with -9 | fails after 29 s | still waiting after 300 s |
+| Idle, 4.4 h, a call every minute | no failure, memory flat after the first hour | the same |
+| 50 idle connections (one machine) | 6 to 8 MiB, 0.7 % of a core | 29 to 30 MiB, 0.1 % of a core |
+
+Fixed after the test: `YA_NET_RELAY_URLS` takes `quic=PORT` or `quic=off`
+after a relay URL. Without it a node behind NAT asked for its address on a
+port the relay did not serve, published no public address and stayed relayed.
+
+Found, not changed (each is a choice, not a slip):
+
+* A node counts as public when its record lists any internet address, which
+  with address discovery working is true behind NAT too. It then broadcasts
+  to 30 nodes and a provider would advertise itself as public. Wanted: a
+  reachability check, or not counting observed addresses.
+* The directory keeps records in memory and nodes republish every 20 minutes:
+  after a directory restart, new connections to a node fail until its next
+  republish (16 minutes in the test). Existing connections are not affected.
+* Every start uses a new endpoint key. A peer that looks a restarted node up
+  before its new record arrives dials the old endpoint and waits 10 s.
+* With more than 15 identities, which aliases are left out of the record
+  follows the identity list order, so a new alias can hide an older one.
+* 256 streams per connection limit bursts of concurrent calls.
+* Idle traffic is higher than on `hybrid` (about 600 B/s against 40 B/s for a
+  node with 3 peers): a relay path is kept alive next to every direct
+  connection, and address discovery repeats every 25 s.
+* There are no default relay or directory URLs yet, so a node without
+  `YA_NET_DIRECTORY_URLS` does not start (stage 3).
+
+Not tested: payments, a provider running tasks, VPN, goth.
+
 ## Changes needed in golem-p2p
 
 In priority order, for the first release:
