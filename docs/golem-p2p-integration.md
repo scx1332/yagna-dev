@@ -84,6 +84,15 @@ yagna service run
 (local relays with a self-signed certificate); `YA_NET_P2P_BIND_ADDR` sets the
 UDP bind address.
 
+A relay URL may be followed by `quic=PORT` or `quic=off`, as in golem-p2p's
+`--relay`: the UDP port of the relay's QUIC address discovery (QAD), or none,
+for example
+`YA_NET_RELAY_URLS=https://relay-1.example.org:56002,quic=56003,https://relay-2.example.org`.
+Without it, iroh asks for QAD on port 7842. QAD is how a node learns its
+public address: a node behind NAT whose relays do not answer it publishes
+only its local addresses and gets no direct connections to nodes outside its
+network (measured between two machines: every connection stayed relayed).
+
 **Stage 2 is done** (2026-12-06), except the market test suite and goth (see
 below). It needs golem-p2p with the neighbours query (golem-p2p `13baa61` or
 later; `core/net/Cargo.toml` names `10aa482`). The

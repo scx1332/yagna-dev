@@ -57,10 +57,13 @@ pub struct Config {
     pub net_type: NetType,
     #[structopt(env = "YA_NET_RELAY_HOST")]
     pub host: Option<String>,
-    /// `p2p` net: relay servers (https URLs, comma separated).
+    /// `p2p` net: relay servers (https URLs, comma separated). A URL may be
+    /// followed by `quic=PORT` or `quic=off`, as in golem-p2p's `--relay`:
+    /// the UDP port of the relay's QUIC address discovery, or none. Without
+    /// it, iroh's default port 7842.
     #[cfg(feature = "p2p-net")]
     #[structopt(long, env = "YA_NET_RELAY_URLS", use_delimiter = true)]
-    pub relay_urls: Vec<Url>,
+    pub relay_urls: Vec<RelayUrlItem>,
     /// `p2p` net: node record directories (URLs, comma separated).
     #[cfg(feature = "p2p-net")]
     #[structopt(long, env = "YA_NET_DIRECTORY_URLS", use_delimiter = true)]
@@ -87,11 +90,73 @@ pub struct Config {
     pub session_request_timeout: Duration,
 }
 
+/// One comma-separated item of `YA_NET_RELAY_URLS`: a relay URL, or the
+/// QUIC address discovery port of the relay URL before it (`quic=PORT`;
+/// `quic=off` is `None`).
+#[cfg(feature = "p2p-net")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayUrlItem {
+    Url(Url),
+    QuicPort(Option<u16>),
+}
+
+#[cfg(feature = "p2p-net")]
+impl std::str::FromStr for RelayUrlItem {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.split_once('=') {
+            Some(("quic", v)) if v.eq_ignore_ascii_case("off") => Ok(RelayUrlItem::QuicPort(None)),
+            Some(("quic", v)) => match v.parse::<u16>() {
+                Ok(port) if port > 0 => Ok(RelayUrlItem::QuicPort(Some(port))),
+                _ => Err(format!("invalid QUIC port {v:?} (expected 1-65535 or off)")),
+            },
+            _ => s
+                .parse::<Url>()
+                .map(RelayUrlItem::Url)
+                .map_err(|e| format!("{s:?}: {e}")),
+        }
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Config, structopt::clap::Error> {
         // Empty command line arguments, because we want to use ENV fallback
         // or default values if ENV variables are not set.
         Config::from_iter_safe(&[""])
+    }
+}
+
+#[cfg(all(test, feature = "p2p-net"))]
+mod relay_url_tests {
+    use super::{Config, RelayUrlItem};
+    use structopt::StructOpt;
+
+    #[test]
+    fn relay_urls_with_quic_ports() {
+        let config = Config::from_iter_safe([
+            "",
+            "--relay-urls",
+            "https://a.example:56002,quic=56003,https://b.example,https://c.example,quic=off",
+        ])
+        .unwrap();
+        assert_eq!(
+            config.relay_urls,
+            vec![
+                RelayUrlItem::Url("https://a.example:56002".parse().unwrap()),
+                RelayUrlItem::QuicPort(Some(56003)),
+                RelayUrlItem::Url("https://b.example".parse().unwrap()),
+                RelayUrlItem::Url("https://c.example".parse().unwrap()),
+                RelayUrlItem::QuicPort(None),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_relay_url_items() {
+        for item in ["quic=0", "quic=70000", "quic=", "relay.example", "quic"] {
+            assert!(item.parse::<RelayUrlItem>().is_err(), "{}", item);
+        }
     }
 }
 

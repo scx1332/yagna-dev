@@ -18,6 +18,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use golem_p2p::iroh::tls::CaTlsConfig;
+use golem_p2p::iroh::{RelayConfig, RelayUrl};
 use golem_p2p::{Discovery, Endpoint, HttpDirectory, Identities, MultiDiscovery};
 use ya_core_model::identity::event::IdentityEvent;
 use ya_core_model::net::local::{
@@ -34,7 +35,7 @@ use super::neighbours::{self, Neighbourhood};
 use super::signer::{self, GsbSigner};
 use super::transport::{self, Incoming, Reply};
 use crate::bcast::BCastService;
-use crate::config::Config;
+use crate::config::{Config, RelayUrlItem};
 use crate::hybrid::codec;
 use crate::hybrid::testing::{parse_from_to_addr, parse_net_to_addr};
 
@@ -243,6 +244,33 @@ async fn local_identities() -> anyhow::Result<LocalIdentities> {
     })
 }
 
+/// The relays of `YA_NET_RELAY_URLS`, each with the QUIC address discovery
+/// port given after it (`quic=PORT` or `quic=off`), else iroh's default.
+fn relay_configs(items: &[RelayUrlItem]) -> anyhow::Result<Vec<RelayConfig>> {
+    let mut relays: Vec<(RelayConfig, bool)> = Vec::new();
+    for item in items {
+        match item {
+            RelayUrlItem::Url(url) => {
+                relays.push((RelayConfig::from(RelayUrl::from(url.clone())), false))
+            }
+            RelayUrlItem::QuicPort(port) => {
+                let (relay, set) = relays.last_mut().ok_or_else(|| {
+                    anyhow!("YA_NET_RELAY_URLS: a quic option before any relay URL")
+                })?;
+                if std::mem::replace(set, true) {
+                    anyhow::bail!("YA_NET_RELAY_URLS: two quic options for {}", relay.url);
+                }
+                match port {
+                    None => relay.quic = None,
+                    // `RelayConfig::from` set iroh's default port.
+                    Some(port) => relay.quic.iter_mut().for_each(|quic| quic.port = *port),
+                }
+            }
+        }
+    }
+    Ok(relays.into_iter().map(|(relay, _)| relay).collect())
+}
+
 fn relay_tls(config: &Config) -> anyhow::Result<Option<CaTlsConfig>> {
     use rustls_pki_types::pem::PemObject;
     use rustls_pki_types::CertificateDer;
@@ -271,6 +299,7 @@ pub(super) async fn start_network(config: Arc<Config>, rt: Handle) -> anyhow::Re
     if config.relay_urls.is_empty() {
         log::warn!("YA_NET_RELAY_URLS is empty: only direct connections are possible");
     }
+    let relays = relay_configs(&config.relay_urls)?;
     let relay_tls = relay_tls(&config)?;
 
     // Signing requests from golem-p2p are answered here, on the net thread;
@@ -279,7 +308,6 @@ pub(super) async fn start_network(config: Arc<Config>, rt: Handle) -> anyhow::Re
     tokio::task::spawn_local(signer::serve(sign_rx));
     let signer = GsbSigner::new(sign_tx);
 
-    let relays = config.relay_urls.clone();
     let directories = config.directory_urls.clone();
     let bind_addr = config.p2p_bind_addr;
     let identities = ids.endpoint.clone();
@@ -291,8 +319,8 @@ pub(super) async fn start_network(config: Arc<Config>, rt: Handle) -> anyhow::Re
             }
             let discovery: Arc<dyn Discovery> = Arc::new(discovery);
             let mut builder = Endpoint::builder(signer, identities).discovery(discovery.clone());
-            for url in relays {
-                builder = builder.relay(url.into());
+            for relay in relays {
+                builder = builder.relay_config(relay);
             }
             if let Some(tls) = relay_tls {
                 builder = builder.relay_tls(tls);
@@ -744,6 +772,36 @@ mod tests {
             public_address(&format!("/net/{}/x", id.to_uppercase().replace("0X", "0x"))),
             Some((node, "/public/x".to_string()))
         );
+    }
+
+    #[test]
+    fn relay_quic_ports() {
+        let items: Vec<RelayUrlItem> =
+            "https://a.example:56002,quic=56003,https://b.example,https://c.example,quic=off"
+                .split(',')
+                .map(|s| s.parse().unwrap())
+                .collect();
+        let relays = relay_configs(&items).unwrap();
+        let ports: Vec<_> = relays
+            .iter()
+            .map(|r| (r.url.to_string(), r.quic.as_ref().map(|q| q.port)))
+            .collect();
+        assert_eq!(
+            ports,
+            vec![
+                ("https://a.example:56002/".to_string(), Some(56003)),
+                ("https://b.example/".to_string(), Some(7842)),
+                ("https://c.example/".to_string(), None),
+            ]
+        );
+
+        for bad in [
+            "quic=56003,https://a.example",
+            "https://a.example,quic=1,quic=2",
+        ] {
+            let items: Vec<RelayUrlItem> = bad.split(',').map(|s| s.parse().unwrap()).collect();
+            assert!(relay_configs(&items).is_err(), "{}", bad);
+        }
     }
 
     #[test]
