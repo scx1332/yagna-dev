@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use std::path::Path;
 use tokio::{net::TcpStream, process::Command};
 use url::Url;
 
@@ -6,7 +7,7 @@ use ya_core_model::NodeId;
 
 use crate::command::YaCommand;
 
-pub async fn get_command_raw_output(program: &str, args: &[&str]) -> Result<Vec<u8>> {
+pub async fn get_command_raw_output(program: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let mut command = Command::new(program);
     command.args(args);
     log::debug!("executing {:?} {:?}", program, args);
@@ -25,12 +26,12 @@ pub async fn get_command_raw_output(program: &str, args: &[&str]) -> Result<Vec<
     Ok(command_output.stdout)
 }
 
-pub async fn get_command_output(program: &str, args: &[&str]) -> Result<String> {
+pub async fn get_command_output(program: &Path, args: &[&str]) -> Result<String> {
     let output = get_command_raw_output(program, args).await?;
     Ok(String::from_utf8(output)?)
 }
 
-pub async fn get_command_json_output(program: &str, args: &[&str]) -> Result<serde_json::Value> {
+pub async fn get_command_json_output(program: &Path, args: &[&str]) -> Result<serde_json::Value> {
     let output = get_command_raw_output(program, args).await?;
     Ok(serde_json::from_slice(&output)?)
 }

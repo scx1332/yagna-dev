@@ -180,7 +180,7 @@ pub async fn run() -> Result</*exit code*/ i32> {
     table.set_format(*format::consts::FORMAT_BOX_CHARS);
 
     if is_running {
-        let (_offers_cnt, network) = get_payment_network().await?;
+        let (_offers_cnt, network) = get_payment_network(&cmd).await?;
         let network_group = get_network_group(&network);
 
         let payments = {
@@ -288,9 +288,9 @@ pub async fn run() -> Result</*exit code*/ i32> {
     Ok(0)
 }
 
-async fn get_payment_network() -> Result<(usize, NetworkName)> {
+async fn get_payment_network(cmd: &YaCommand) -> Result<(usize, NetworkName)> {
     // Dirty hack: we determine currently used payment network by checking latest offer properties
-    let app_key = appkey::get_app_key().await?;
+    let app_key = appkey::get_app_key(cmd).await?;
     let mkt_api: ya_client::market::MarketProviderApi =
         ya_client::web::WebClient::with_token(&app_key).interface()?;
     let offers = mkt_api.get_offers().await?;

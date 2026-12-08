@@ -151,7 +151,7 @@ pub async fn run(config: RunConfig) -> Result</*exit code*/ i32> {
     let cmd = YaCommand::new()?;
 
     let service = cmd.yagna()?.service_run(&config).await?;
-    let app_key = appkey::get_app_key().await?;
+    let app_key = appkey::get_app_key(&cmd).await?;
 
     let provider_config = cmd.ya_provider()?.get_config().await?;
     let address =

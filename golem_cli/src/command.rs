@@ -1,7 +1,7 @@
 //! Subcommand execution handling
 
 use directories::UserDirs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::{env, fs};
 use tokio::process::Command;
 
@@ -37,8 +37,14 @@ impl YaCommand {
         })
     }
 
+    /// Path of a binary that comes with golemsp: golemsp runs the `yagna`
+    /// and `ya-provider` next to it, not the ones on `PATH`.
+    pub fn binary(&self, name: &str) -> PathBuf {
+        self.base_path.join(name)
+    }
+
     pub fn ya_provider(&self) -> anyhow::Result<YaProviderCommand> {
-        let mut cmd = Command::new(self.base_path.join("ya-provider"));
+        let mut cmd = Command::new(self.binary("ya-provider"));
 
         if let Some(user_dirs) = UserDirs::new() {
             let plugins_dir = user_dirs.home_dir().join(".local/lib/yagna/plugins");
@@ -51,7 +57,7 @@ impl YaCommand {
     }
 
     pub fn yagna(&self) -> anyhow::Result<YagnaCommand> {
-        let cmd = Command::new(self.base_path.join("yagna"));
+        let cmd = Command::new(self.binary("yagna"));
         Ok(YagnaCommand { cmd })
     }
 }

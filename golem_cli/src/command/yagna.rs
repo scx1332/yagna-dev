@@ -371,7 +371,10 @@ impl YagnaCommand {
         if let Some(core_log) = std::env::var_os("YA_CORE_LOG") {
             cmd.env("RUST_LOG", core_log);
         } else {
-            cmd.env("RUST_LOG", "info,actix_web::middleware=warn");
+            // yagna applies its own default filter, which keeps the per-packet
+            // tracing of the p2p net (iroh) out of the log. golemsp's RUST_LOG
+            // is for golemsp and ya-provider.
+            cmd.env_remove("RUST_LOG");
         }
 
         #[cfg(target_os = "linux")]

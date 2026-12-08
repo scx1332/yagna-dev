@@ -142,8 +142,11 @@ impl CliArgs {
     fn resolve_context(&self) -> Result<(CliCtx, gsb_endpoint::ResolvedGsbEndpoint)> {
         let is_default_data_dir = self.data_dir == DataDir::new(clap::crate_name!());
         let data_dir = self.get_data_dir()?;
-        let gsb_endpoint =
-            gsb_endpoint::resolve(self.gsb_url.clone(), &data_dir, is_default_data_dir)?;
+        let gsb_endpoint = if matches!(self.command, CliCommand::Service(ServiceCommand::Run(_))) {
+            gsb_endpoint::resolve(self.gsb_url.clone(), &data_dir, is_default_data_dir)?
+        } else {
+            gsb_endpoint::resolve_client(self.gsb_url.clone(), &data_dir, is_default_data_dir)?
+        };
 
         let ctx = CliCtx {
             data_dir,

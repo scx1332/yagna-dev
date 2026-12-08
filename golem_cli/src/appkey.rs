@@ -1,5 +1,7 @@
+use crate::command::YaCommand;
 use crate::utils::{get_command_json_output, get_command_output, move_string_out_of_json};
 use anyhow::Result;
+use std::path::Path;
 
 struct AppKey {
     name: String,
@@ -42,20 +44,21 @@ fn get_existing_key_from_output(mut command_output: serde_json::Value) -> Option
     Some(key.key)
 }
 
-async fn get_existing_key() -> Result<Option<String>> {
-    let mut keys = get_command_json_output("yagna", &["app-key", "list", "--json"]).await?;
+async fn get_existing_key(yagna: &Path) -> Result<Option<String>> {
+    let mut keys = get_command_json_output(yagna, &["app-key", "list", "--json"]).await?;
     Ok(match keys.get_mut("values") {
         Some(values) => get_existing_key_from_output_compat(values.take()),
         None => get_existing_key_from_output(keys),
     })
 }
 
-pub async fn get_app_key() -> Result<String> {
-    if let Some(key) = get_existing_key().await? {
+pub async fn get_app_key(cmd: &YaCommand) -> Result<String> {
+    let yagna = cmd.binary("yagna");
+    if let Some(key) = get_existing_key(&yagna).await? {
         return Ok(key);
     }
     Ok(
-        get_command_output("yagna", &["app-key", "create", "golem-cli"])
+        get_command_output(&yagna, &["app-key", "create", "golem-cli"])
             .await?
             .trim_end()
             .to_string(),

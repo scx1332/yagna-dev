@@ -29,12 +29,13 @@ struct Resources {
     storage_gib: f64,
 }
 
-async fn get_resources() -> Result<Resources> {
-    let profiles = get_command_json_output("ya-provider", &["profile", "list", "--json"]).await?;
+async fn get_resources(cmd: &YaCommand) -> Result<Resources> {
+    let ya_provider = cmd.binary("ya-provider");
+    let profiles = get_command_json_output(&ya_provider, &["profile", "list", "--json"]).await?;
     let mut profiles = serde_json::from_value::<HashMap<String, Resources>>(profiles)?;
 
     let active_profile =
-        get_command_json_output("ya-provider", &["profile", "active", "--json"]).await?;
+        get_command_json_output(&ya_provider, &["profile", "active", "--json"]).await?;
     let active_profile =
         move_string_out_of_json(active_profile).ok_or_else(|| anyhow!("Invalid format"))?;
 
@@ -43,8 +44,8 @@ async fn get_resources() -> Result<Resources> {
         .ok_or_else(|| anyhow!("Active profile not found???"))
 }
 
-pub async fn show_resources() -> Result<()> {
-    let resources = get_resources().await?;
+pub async fn show_resources(cmd: &YaCommand) -> Result<()> {
+    let resources = get_resources(cmd).await?;
     println!("Shared resources:");
     println!("\tcores:\t{}", resources.cpu_threads);
     println!("\tmemory:\t{} GiB", resources.mem_gib);
@@ -111,7 +112,7 @@ pub async fn show_prices(cmd: &YaCommand) -> Result<()> {
 pub async fn run() -> Result</*exit code*/ i32> {
     let cmd = YaCommand::new()?;
     show_provider_config(&cmd).await?;
-    show_resources().await?;
+    show_resources(&cmd).await?;
     show_prices(&cmd).await?;
     Ok(0)
 }

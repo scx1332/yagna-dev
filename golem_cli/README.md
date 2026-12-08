@@ -51,9 +51,9 @@ running work must receive the configured termination grace period.
 
 ## For developers
 
-`golem` will search for `yagna` and `ya-provider` in `$PATH`.
-
-Example for running it from `ya-prov` subdirectory:
+`golemsp` runs the `yagna` and `ya-provider` binaries in its own directory, not
+the ones on `PATH`. To run it from the workspace, build them into the same
+target directory:
 ```bash
-PATH="${PWD}/../target/debug/:${PATH}" cargo run -p golem -- --help
+cargo build -p yagna -p ya-provider && cargo run -p golemsp -- --help
 ```

@@ -61,6 +61,93 @@ pub fn resolve(
     ))
 }
 
+/// Resolves GSB for a command that connects to a running service.
+///
+/// The generated default depends on the session: a service started without
+/// `XDG_RUNTIME_DIR` (a system unit, cron, `sudo -u`) listens in
+/// `<data dir>/run`, one started in a login session under
+/// `$XDG_RUNTIME_DIR/yagna`. When no service accepts connections at this
+/// command's own default, the other location of the same data directory is
+/// used if a socket of this user there does. `yagna service run` itself uses
+/// [`resolve`].
+pub fn resolve_client(
+    explicit: Option<Url>,
+    data_dir: &Path,
+    is_default_data_dir: bool,
+) -> Result<ResolvedGsbEndpoint> {
+    let endpoint = resolve(explicit, data_dir, is_default_data_dir)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        client_endpoint(
+            endpoint,
+            data_dir,
+            is_default_data_dir,
+            Path::new("/run/user"),
+        )
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(endpoint)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn client_endpoint(
+    endpoint: ResolvedGsbEndpoint,
+    data_dir: &Path,
+    is_default_data_dir: bool,
+    run_user_root: &Path,
+) -> Result<ResolvedGsbEndpoint> {
+    let Some(managed) = endpoint.managed.as_ref() else {
+        return Ok(endpoint);
+    };
+    // A socket left behind by a killed service refuses connections.
+    if accepts_connections(&managed.socket_path) {
+        return Ok(endpoint);
+    }
+
+    let uid = unsafe { libc::geteuid() };
+    // The other kind of session: the data directory if this command has a
+    // runtime directory, the login session's runtime directory if it has not.
+    let other_runtime_dir =
+        (managed.trusted_root == data_dir).then(|| run_user_root.join(uid.to_string()));
+    let other = ya_sb_proto::linux_default_gsb_endpoint(
+        data_dir,
+        is_default_data_dir,
+        other_runtime_dir.as_deref(),
+    );
+    if other.socket_path != managed.socket_path
+        && is_own_socket(&other.socket_path, uid)
+        && accepts_connections(&other.socket_path)
+    {
+        log::debug!(
+            "no GSB service at {}, using {}",
+            managed.socket_path.display(),
+            other.socket_path.display()
+        );
+        return resolve_generated_unix(other);
+    }
+    Ok(endpoint)
+}
+
+#[cfg(target_os = "linux")]
+fn accepts_connections(path: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn is_own_socket(path: &Path, uid: u32) -> bool {
+    let is_socket = fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_socket() && metadata.uid() == uid)
+        .unwrap_or(false);
+    is_socket
+        && path
+            .parent()
+            .is_some_and(|dir| validate_owned_dir(dir, uid).is_ok())
+}
+
 fn resolve_generated(endpoint: ya_sb_proto::GeneratedGsbEndpoint) -> Result<ResolvedGsbEndpoint> {
     match endpoint {
         ya_sb_proto::GeneratedGsbEndpoint::Tcp(addr) => Ok(ResolvedGsbEndpoint {
@@ -344,6 +431,104 @@ mod tests {
                     & 0o777,
                 0o600
             );
+        }
+
+        #[cfg(target_os = "linux")]
+        fn listen(endpoint: &ResolvedGsbEndpoint) -> UnixListener {
+            assert!(prepare_private_default_parent(endpoint).unwrap());
+            UnixListener::bind(endpoint.managed_socket_path().unwrap()).unwrap()
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn client_in_login_session_finds_service_started_without_runtime_dir() {
+            let root = tempfile::tempdir().unwrap();
+            let runtime_dir = root.path().join("runtime");
+            let data_dir = root.path().join("data");
+            fs::create_dir(&runtime_dir).unwrap();
+            fs::create_dir(&data_dir).unwrap();
+            let service = resolve_unix(ya_sb_proto::linux_default_gsb_endpoint(
+                &data_dir, true, None,
+            ));
+            let _listener = listen(&service);
+
+            let client = resolve_unix(ya_sb_proto::linux_default_gsb_endpoint(
+                &data_dir,
+                true,
+                Some(&runtime_dir),
+            ));
+            let resolved =
+                client_endpoint(client, &data_dir, true, &root.path().join("run-user")).unwrap();
+
+            assert_eq!(resolved.url(), service.url());
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn client_without_runtime_dir_finds_service_of_login_session() {
+            let root = tempfile::tempdir().unwrap();
+            let run_user = root.path().join("run-user");
+            let runtime_dir = run_user.join(unsafe { libc::geteuid() }.to_string());
+            let data_dir = root.path().join("data");
+            fs::create_dir_all(&runtime_dir).unwrap();
+            fs::create_dir(&data_dir).unwrap();
+            let service = resolve_unix(ya_sb_proto::linux_default_gsb_endpoint(
+                &data_dir,
+                false,
+                Some(&runtime_dir),
+            ));
+            let _listener = listen(&service);
+
+            let client = resolve_unix(ya_sb_proto::linux_default_gsb_endpoint(
+                &data_dir, false, None,
+            ));
+            let resolved = client_endpoint(client, &data_dir, false, &run_user).unwrap();
+
+            assert_eq!(resolved.url(), service.url());
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn client_keeps_own_default_unless_a_socket_is_only_elsewhere() {
+            let root = tempfile::tempdir().unwrap();
+            let runtime_dir = root.path().join("runtime");
+            let run_user = root.path().join("run-user");
+            let data_dir = root.path().join("data");
+            fs::create_dir(&runtime_dir).unwrap();
+            fs::create_dir(&data_dir).unwrap();
+            let client = || {
+                resolve_unix(ya_sb_proto::linux_default_gsb_endpoint(
+                    &data_dir,
+                    true,
+                    Some(&runtime_dir),
+                ))
+            };
+            let in_data_dir = resolve_unix(ya_sb_proto::linux_default_gsb_endpoint(
+                &data_dir, true, None,
+            ));
+
+            // Nothing anywhere: the error names the command's own default.
+            let resolved = client_endpoint(client(), &data_dir, true, &run_user).unwrap();
+            assert_eq!(resolved.url(), client().url());
+
+            // Not a socket: not taken.
+            assert!(prepare_private_default_parent(&in_data_dir).unwrap());
+            fs::write(in_data_dir.managed_socket_path().unwrap(), b"").unwrap();
+            let resolved = client_endpoint(client(), &data_dir, true, &run_user).unwrap();
+            assert_eq!(resolved.url(), client().url());
+            fs::remove_file(in_data_dir.managed_socket_path().unwrap()).unwrap();
+
+            // A service at both: the command's own default wins.
+            let _elsewhere = listen(&in_data_dir);
+            let own = listen(&client());
+            let resolved = client_endpoint(client(), &data_dir, true, &run_user).unwrap();
+            assert_eq!(resolved.url(), client().url());
+
+            // Only a stale socket at the own default (its service was killed).
+            drop(own);
+            assert!(client().managed_socket_path().unwrap().exists());
+            let resolved = client_endpoint(client(), &data_dir, true, &run_user).unwrap();
+            assert_eq!(resolved.url(), in_data_dir.url());
         }
 
         #[test]
