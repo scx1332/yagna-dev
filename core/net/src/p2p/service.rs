@@ -9,6 +9,7 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context as _};
 use futures::future::{self, LocalBoxFuture};
@@ -288,6 +289,13 @@ fn relay_tls(config: &Config) -> anyhow::Result<Option<CaTlsConfig>> {
     Ok(Some(CaTlsConfig::embedded().with_extra_roots(certs)))
 }
 
+/// Lifetime of the node's record in the directory; golem-p2p republishes
+/// it after a third of that. A node that stops withdraws its record, but
+/// one that dies stays among the neighbours other nodes broadcast to until
+/// the record expires (the directory allows 5 more minutes for clock
+/// differences), so the lifetime is short. golem-p2p's default is 1 h.
+const RECORD_TTL: Duration = Duration::from_secs(300);
+
 pub(super) async fn start_network(config: Arc<Config>, rt: Handle) -> anyhow::Result<P2pNet> {
     let ids = local_identities().await?;
     let default_id = ids.default_id;
@@ -318,7 +326,9 @@ pub(super) async fn start_network(config: Arc<Config>, rt: Handle) -> anyhow::Re
                 discovery = discovery.with(HttpDirectory::new(url)?);
             }
             let discovery: Arc<dyn Discovery> = Arc::new(discovery);
-            let mut builder = Endpoint::builder(signer, identities).discovery(discovery.clone());
+            let mut builder = Endpoint::builder(signer, identities)
+                .discovery(discovery.clone())
+                .record_ttl(RECORD_TTL);
             for relay in relays {
                 builder = builder.relay_config(relay);
             }

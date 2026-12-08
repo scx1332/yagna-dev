@@ -28,7 +28,7 @@ ya-client-model.workspace = true
 ya-core-model = { workspace = true, features = ["net", "identity"] }
 
 ya-relay-client = { workspace = true }
-golem-p2p = { git = "https://github.com/golemfactory/golem-p2p", rev = "10aa48226bee72ce42ca4229e29e3434c5c91012", optional = true }
+golem-p2p = { git = "https://github.com/golemfactory/golem-p2p", rev = "814c0a1ec8d5985a63c17df6521461660a65529c", optional = true }
 # PEM parsing of YA_NET_RELAY_CA (already in the tree through rustls)
 rustls-pki-types = { version = "1", features = ["std"], optional = true }
 
