@@ -30,8 +30,8 @@ use crate::acl::{AccessRole, Acl, Error as AclError};
 use crate::agreement::Agreement;
 use crate::error::Error;
 use crate::message::{
-    ExecuteCommand, GetStdOut, Initialize, RuntimeEvent, SetState, Shutdown, ShutdownReason,
-    SignExeScript, Stop, UpdateDeployment,
+    EventSender, ExecuteCommand, GetStdOut, Initialize, RuntimeEvent, SetState, Shutdown,
+    ShutdownReason, SignExeScript, Stop, UpdateDeployment,
 };
 use crate::runtime::{Runtime, RuntimeMode};
 use crate::service::{self, ServiceAddr, ServiceControl};
@@ -147,7 +147,7 @@ impl<R: Runtime> RuntimeRef<R> {
         exec: activity::Exec,
         runtime: Addr<R>,
         transfers: Addr<TransferService>,
-        mut events: mpsc::Sender<RuntimeEvent>,
+        mut events: EventSender,
         mut control: oneshot::Receiver<()>,
     ) {
         let batch_id = exec.batch_id.clone();

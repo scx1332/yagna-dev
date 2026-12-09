@@ -1,14 +1,18 @@
 use crate::error::Error;
+use crate::output::stream::StreamGate;
 use crate::runtime::RuntimeMode;
 use crate::state::CommandStateRepr;
 use crate::Result;
 
 use actix::prelude::*;
 use futures::channel::mpsc;
-use futures::{Sink, SinkExt};
+use futures::{ready, Sink, SinkExt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
+use tokio::time::Sleep;
 
 use ya_client_model::activity;
 use ya_client_model::activity::activity_state::{State, StatePair};
@@ -81,7 +85,7 @@ pub struct ExecuteCommand {
     pub batch_id: String,
     pub idx: usize,
     pub command: ExeScriptCommand,
-    pub tx: mpsc::Sender<RuntimeEvent>,
+    pub tx: EventSender,
 }
 
 impl ExecuteCommand {
@@ -164,7 +168,76 @@ impl RuntimeEvent {
 pub struct CommandContext {
     pub batch_id: String,
     pub idx: usize,
-    pub tx: mpsc::Sender<RuntimeEvent>,
+    pub tx: EventSender,
+}
+
+/// Sends the runtime events of a batch to the ExeUnit. Waits while the
+/// batch's output stream is full (see [`crate::output::stream`]), which holds
+/// the producer of the events back.
+pub struct EventSender {
+    tx: mpsc::Sender<RuntimeEvent>,
+    gate: Option<StreamGate>,
+    timer: Option<Pin<Box<Sleep>>>,
+}
+
+impl EventSender {
+    pub(crate) fn new(tx: mpsc::Sender<RuntimeEvent>, gate: Option<StreamGate>) -> Self {
+        EventSender {
+            tx,
+            gate,
+            timer: None,
+        }
+    }
+}
+
+impl Clone for EventSender {
+    fn clone(&self) -> Self {
+        EventSender::new(self.tx.clone(), self.gate.clone())
+    }
+}
+
+impl std::fmt::Debug for EventSender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventSender")
+            .field("tx", &self.tx)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Sink<RuntimeEvent> for EventSender {
+    type Error = mpsc::SendError;
+
+    fn poll_ready(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::result::Result<(), Self::Error>> {
+        let this = self.get_mut();
+        if let Some(gate) = &this.gate {
+            ready!(gate.poll_writable(cx, &mut this.timer));
+        }
+        this.tx.poll_ready(cx)
+    }
+
+    fn start_send(
+        self: Pin<&mut Self>,
+        item: RuntimeEvent,
+    ) -> std::result::Result<(), Self::Error> {
+        self.get_mut().tx.start_send(item)
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::result::Result<(), Self::Error>> {
+        Pin::new(&mut self.get_mut().tx).poll_flush(cx)
+    }
+
+    fn poll_close(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::result::Result<(), Self::Error>> {
+        Pin::new(&mut self.get_mut().tx).poll_close(cx)
+    }
 }
 
 #[derive(Clone, Debug, Default, Message)]

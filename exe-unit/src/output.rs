@@ -1,27 +1,51 @@
-use futures::channel::mpsc;
-use futures::StreamExt;
-use tokio_util::codec::{BytesCodec, FramedRead};
+use std::pin::Pin;
+
+use futures::future::poll_fn;
+use futures::Sink;
+use tokio::io::AsyncReadExt;
 use ya_client_model::activity::{CaptureFormat, CaptureMode, CapturePart, CommandOutput};
 
-use crate::message::RuntimeEvent;
+use crate::message::{EventSender, RuntimeEvent};
+use crate::output::stream::MAX_EVENT_OUTPUT;
+
+pub(crate) mod stream;
 
 const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 
-pub(crate) async fn forward_output<F, R>(read: R, tx: &mpsc::Sender<RuntimeEvent>, f: F)
+/// Forwards the output of a process as events, reading only when the batch's
+/// output stream takes more: a full stream leaves the pipe full and so holds
+/// the process back.
+pub(crate) async fn forward_output<F, R>(read: R, tx: &EventSender, f: F)
 where
     F: Fn(Vec<u8>) -> RuntimeEvent + 'static,
     R: tokio::io::AsyncRead + 'static,
 {
-    let tx = tx.clone();
-    let stream = FramedRead::new(read, BytesCodec::new())
-        .filter_map(|result| async { result.ok() })
-        .ready_chunks(16)
-        .map(|v| v.into_iter().flat_map(|b| b.to_vec()).collect())
-        .map(f)
-        .map(Ok);
-
-    if let Err(e) = stream.forward(tx).await {
-        log::error!("Error forwarding output: {:?}", e);
+    let mut tx = tx.clone();
+    let mut read = Box::pin(read);
+    let mut buf = vec![0u8; MAX_EVENT_OUTPUT];
+    loop {
+        if poll_fn(|cx| Pin::new(&mut tx).poll_ready(cx))
+            .await
+            .is_err()
+        {
+            log::error!("Error forwarding output: the ExeUnit is gone");
+            return;
+        }
+        let len = match read.read(&mut buf).await {
+            Ok(0) => return,
+            Ok(len) => len,
+            Err(e) => {
+                log::error!("Error reading output: {}", e);
+                return;
+            }
+        };
+        if Pin::new(&mut tx)
+            .start_send(f(buf[..len].to_vec()))
+            .is_err()
+        {
+            log::error!("Error forwarding output: the ExeUnit is gone");
+            return;
+        }
     }
 }
 
@@ -31,6 +55,8 @@ pub(crate) struct CapturedOutput {
     pub format: CaptureFormat,
     head: CaptureBuffer,
     tail: CaptureBuffer,
+    /// Start of a UTF-8 character split between two writes of a `Str` stream.
+    partial: Vec<u8>,
 }
 
 impl CapturedOutput {
@@ -41,6 +67,7 @@ impl CapturedOutput {
             format: CaptureFormat::default(),
             head: CaptureBuffer::all(),
             tail: CaptureBuffer::discard(),
+            partial: Vec::new(),
         }
     }
 
@@ -51,6 +78,7 @@ impl CapturedOutput {
             format: CaptureFormat::default(),
             head: CaptureBuffer::discard(),
             tail: CaptureBuffer::discard(),
+            partial: Vec::new(),
         }
     }
 
@@ -97,12 +125,61 @@ impl CapturedOutput {
         };
 
         match self.format {
+            CaptureFormat::Str if self.stream => output
+                .and_then(|b| self.stream_utf8(b))
+                .map(CommandOutput::Str),
             CaptureFormat::Str => {
                 output.map(|b| CommandOutput::Str(String::from_utf8_lossy(b).to_string()))
             }
             CaptureFormat::Bin => output.map(|b| CommandOutput::Bin(b.to_vec())),
         }
     }
+
+    /// Converts streamed bytes to a string, keeping back the start of a
+    /// character that the next write completes.
+    fn stream_utf8(&mut self, bytes: &[u8]) -> Option<String> {
+        let mut data = std::mem::take(&mut self.partial);
+        data.extend_from_slice(bytes);
+        let keep = incomplete_utf8_tail(&data);
+        self.partial = data.split_off(data.len() - keep);
+        if data.is_empty() {
+            return None;
+        }
+        Some(
+            String::from_utf8(data)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        )
+    }
+
+    /// Streamed output kept back by [`Self::write`]: the output has ended, so
+    /// it is not completed any more.
+    pub fn flush(&mut self) -> Option<CommandOutput> {
+        if self.partial.is_empty() {
+            return None;
+        }
+        let rest = std::mem::take(&mut self.partial);
+        Some(CommandOutput::Str(
+            String::from_utf8_lossy(&rest).into_owned(),
+        ))
+    }
+}
+
+/// Length of an incomplete UTF-8 character at the end of `data`.
+fn incomplete_utf8_tail(data: &[u8]) -> usize {
+    for back in 1..=data.len().min(3) {
+        let byte = data[data.len() - back];
+        if byte & 0xC0 == 0x80 {
+            continue;
+        }
+        let width = match byte {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        return if width > back { back } else { 0 };
+    }
+    0
 }
 
 impl From<Option<CaptureMode>> for CapturedOutput {
@@ -138,6 +215,7 @@ impl From<Option<CaptureMode>> for CapturedOutput {
                     format: format.unwrap_or_default(),
                     head,
                     tail,
+                    partial: Vec::new(),
                 }
             }
             CaptureMode::Stream { limit, format } => CapturedOutput {
@@ -149,6 +227,7 @@ impl From<Option<CaptureMode>> for CapturedOutput {
                     None => CaptureBuffer::all(),
                 },
                 tail: CaptureBuffer::discard(),
+                partial: Vec::new(),
             },
         }
     }
@@ -396,5 +475,47 @@ mod tests {
         );
         assert_eq!(captured.write(&[4]), None);
         assert_eq!(captured.output(), Some(CommandOutput::Bin(vec![1, 2])));
+    }
+
+    #[test]
+    fn streamed_text_keeps_characters_split_between_writes() {
+        let mut captured = CapturedOutput::from(Some(CaptureMode::Stream {
+            limit: None,
+            format: Some(CaptureFormat::Str),
+        }));
+        let text = "zażółć €😀";
+        let bytes = text.as_bytes();
+        let mut streamed = String::new();
+        for chunk in bytes.chunks(3) {
+            if let Some(CommandOutput::Str(s)) = captured.write(chunk) {
+                assert!(!s.contains('\u{FFFD}'), "character broken in {:?}", s);
+                streamed.push_str(&s);
+            }
+        }
+        assert_eq!(captured.flush(), None);
+        assert_eq!(streamed, text);
+        assert_eq!(captured.output_string().as_deref(), Some(text));
+    }
+
+    #[test]
+    fn incomplete_character_at_the_end_is_flushed() {
+        let mut captured = CapturedOutput::from(Some(CaptureMode::Stream {
+            limit: None,
+            format: Some(CaptureFormat::Str),
+        }));
+        assert_eq!(
+            captured.write(&[b'a', 0xE2, 0x82]),
+            Some(CommandOutput::Str("a".into()))
+        );
+        assert_eq!(
+            captured.flush(),
+            Some(CommandOutput::Str("\u{FFFD}".into()))
+        );
+        assert_eq!(captured.flush(), None);
+        // Invalid bytes in the middle are replaced as before.
+        assert_eq!(
+            captured.write(&[b'x', 0xFF, b'y']),
+            Some(CommandOutput::Str("x\u{FFFD}y".into()))
+        );
     }
 }

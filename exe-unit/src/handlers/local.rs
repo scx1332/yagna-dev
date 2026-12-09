@@ -261,6 +261,8 @@ impl<R: Runtime> Handler<Stop> for ExeUnit<R> {
             if let Some(tx) = batch.control.take() {
                 let _ = tx.send(());
             }
+            // The commands must end even if nobody reads their output.
+            batch.stream.release();
         });
 
         let fut = Self::stop_runtime(self.runtime.clone(), ShutdownReason::Interrupted(0))

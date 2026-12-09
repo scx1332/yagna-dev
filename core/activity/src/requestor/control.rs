@@ -1,11 +1,12 @@
 use actix_web::http::header;
 use actix_web::web::{BufMut, Bytes, BytesMut};
 use actix_web::{web, Either, HttpRequest, HttpResponse, Responder};
-use futures::StreamExt;
+use futures::{future, stream, Stream, StreamExt};
 use metrics::counter;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tokio::time::{Instant, MissedTickBehavior};
 use tokio_stream::wrappers::IntervalStream;
 
 use ya_client_model::activity::{
@@ -22,6 +23,10 @@ use ya_service_bus::{timeout::IntoTimeoutFuture, RpcEndpoint};
 use crate::common::*;
 use crate::dao::ActivityDao;
 use crate::{error::Error, Result};
+
+/// Interval of `:ping` comments in a stream of batch results, so that proxies
+/// and clients do not drop a connection while a command is silent.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 pub fn extend_web_scope(scope: actix_web::Scope) -> actix_web::Scope {
     scope
@@ -251,29 +256,50 @@ fn stream_results(
         batch_id: path.batch_id.to_string(),
     };
 
-    let seq = AtomicU64::new(0);
-    let stream = ya_net::from(id.identity)
+    let events = ya_net::from(id.identity)
         .to(*agreement.provider_id())
         .service_transfer(&activity::exeunit::bus_id(&path.activity_id))
         .call_streaming(msg)
         .map(|item| match item {
             Ok(result) => result.map_err(Error::from),
             Err(e) => Err(Error::from(e)),
-        })
-        .map(Either::Left)
-        .chain({
-            let interval = tokio::time::interval(Duration::from_secs(15));
-            IntervalStream::new(interval).map(Either::Right)
-        })
-        .map(move |e| match e {
-            Either::Left(r) => map_event_result(r, seq.fetch_add(1, Ordering::Relaxed)),
-            Either::Right(_) => Ok(Bytes::from_static(":ping\n".as_bytes())),
         });
 
     Ok(HttpResponse::Ok()
         .keep_alive()
         .content_type(mime::TEXT_EVENT_STREAM.essence_str())
-        .streaming(stream))
+        .streaming(event_stream(events, KEEP_ALIVE_INTERVAL)))
+}
+
+/// Server-sent events of a batch, with a `:ping` comment every `ping_interval`.
+fn event_stream<S, T>(
+    events: S,
+    ping_interval: Duration,
+) -> impl Stream<Item = std::result::Result<Bytes, actix_web::Error>>
+where
+    S: Stream<Item = Result<T>>,
+    T: Serialize,
+{
+    enum Item<T> {
+        Event(Result<T>),
+        Ping,
+        End,
+    }
+
+    let events = events
+        .map(Item::Event)
+        .chain(stream::once(future::ready(Item::End)));
+    let mut interval = tokio::time::interval_at(Instant::now() + ping_interval, ping_interval);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let pings = IntervalStream::new(interval).map(|_| Item::Ping);
+
+    let seq = AtomicU64::new(0);
+    stream::select(events, pings)
+        .take_while(|item| future::ready(!matches!(item, Item::End)))
+        .map(move |item| match item {
+            Item::Event(r) => map_event_result(r, seq.fetch_add(1, Ordering::Relaxed)),
+            _ => Ok(Bytes::from_static(":ping\n".as_bytes())),
+        })
 }
 
 fn map_event_result<T: Serialize>(
@@ -366,5 +392,62 @@ mod test {
     fn test_create_activity() {
         let _v: CreateActivityJson =
             serde_json::from_str("\"88c612ff10c44380ae37d939232bbf60\"").unwrap();
+    }
+
+    const PING: Duration = Duration::from_millis(100);
+
+    fn text(item: std::result::Result<Bytes, actix_web::Error>) -> String {
+        String::from_utf8(item.unwrap().to_vec()).unwrap()
+    }
+
+    /// A command that prints nothing for a while still gets pings.
+    #[actix_rt::test]
+    async fn pings_are_sent_while_no_event_comes() {
+        let events = stream::pending::<Result<u32>>();
+        let mut sse = Box::pin(event_stream(events, PING));
+        let started = Instant::now();
+        for _ in 0..3 {
+            let item = tokio::time::timeout(PING * 3, sse.next())
+                .await
+                .expect("no ping while the event stream is silent")
+                .unwrap();
+            assert_eq!(text(item), ":ping\n");
+        }
+        assert!(started.elapsed() < PING * 6);
+    }
+
+    /// Pings come between events, and events keep their ids.
+    #[actix_rt::test]
+    async fn pings_are_interleaved_with_events() {
+        let events = stream::once(async { Ok::<_, Error>(1u32) })
+            .chain(stream::once(async {
+                tokio::time::sleep(PING * 3).await;
+                Ok(2u32)
+            }))
+            .chain(stream::pending());
+        let sse = event_stream(events, PING);
+        let items: Vec<String> = tokio::time::timeout(PING * 5, sse.take(4).map(text).collect())
+            .await
+            .expect("events and pings did not arrive");
+        assert_eq!(items[0], "event: runtime\ndata: 1\nid: 0\n\n");
+        assert!(items[1..].contains(&":ping\n".to_string()), "{:?}", items);
+        let second = items.iter().position(|i| i.contains("data: 2")).unwrap();
+        assert!(items[second].ends_with("id: 1\n\n"));
+        assert!(
+            items[1..second].iter().all(|i| i == ":ping\n"),
+            "{:?}",
+            items
+        );
+    }
+
+    /// When the event stream ends, so does the response.
+    #[actix_rt::test]
+    async fn response_ends_with_the_events() {
+        let events = stream::iter(vec![Ok::<_, Error>(1u32), Ok(2u32)]);
+        let sse = event_stream(events, PING);
+        let items: Vec<String> = tokio::time::timeout(PING * 5, sse.map(text).collect())
+            .await
+            .expect("the response did not end with the events");
+        assert_eq!(items.len(), 2, "{:?}", items);
     }
 }

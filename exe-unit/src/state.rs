@@ -4,12 +4,10 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use futures::channel::{mpsc, oneshot};
-use futures::{SinkExt, StreamExt, TryStreamExt};
+use futures::channel::oneshot;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::broadcast;
 
 pub use ya_client_model::activity::activity_state::{State, StatePair};
 use ya_client_model::activity::exe_script_command::Network;
@@ -21,6 +19,7 @@ use ya_utils_networking::vpn::Error as NetError;
 use crate::error::Error;
 use crate::manifest::ManifestContext;
 use crate::notify::Notify;
+use crate::output::stream::OutputStream;
 use crate::output::CapturedOutput;
 use crate::runtime::RuntimeMode;
 
@@ -96,17 +95,19 @@ pub(crate) struct Batch {
     pub results: Vec<CommandState>,
     pub control: Option<oneshot::Sender<()>>,
     pub notifier: Notify<usize>,
-    pub stream: Broadcast<RuntimeEvent>,
+    pub stream: OutputStream,
 }
 
 impl Batch {
     pub fn new(exec: Exec, control: oneshot::Sender<()>) -> Self {
+        let stderr_formats = exec.exe_script.iter().map(stderr_format).collect();
+        let stream = OutputStream::new(exec.batch_id.clone(), stderr_formats);
         Batch {
             exec,
             results: Default::default(),
             control: Some(control),
             notifier: Default::default(),
-            stream: Default::default(),
+            stream,
         }
     }
 
@@ -125,10 +126,10 @@ impl Batch {
 impl Batch {
     pub fn handle_event(&mut self, event: RuntimeEvent) -> Result<(), Error> {
         let idx = event.index;
-        let stream_event = match &event.kind {
+        match &event.kind {
             RuntimeEventKind::Started { command: _ } => {
-                self.state(idx).map(|_| ())?;
-                Some(event)
+                self.state(idx)?;
+                self.stream.push(event);
             }
             RuntimeEventKind::Finished {
                 return_code,
@@ -141,39 +142,47 @@ impl Batch {
                     0 => CommandResult::Ok,
                     _ => CommandResult::Error,
                 });
+                // A character split at the very end of the output.
+                let rest = [
+                    state
+                        .stdout
+                        .flush()
+                        .filter(|_| state.stdout.stream)
+                        .map(RuntimeEventKind::StdOut),
+                    state
+                        .stderr
+                        .flush()
+                        .filter(|_| state.stderr.stream)
+                        .map(RuntimeEventKind::StdErr),
+                ];
                 self.notifier.notify(idx);
-                Some(event)
+                for kind in IntoIterator::into_iter(rest).flatten() {
+                    let batch_id = event.batch_id.clone();
+                    self.stream.push(RuntimeEvent::new(batch_id, idx, kind));
+                }
+                self.stream.push(event);
             }
             RuntimeEventKind::StdOut(out) => {
                 let state = self.state(idx)?;
                 let output = state.stdout.write(output_bytes(out));
-                output
-                    .filter(|_| state.stdout.stream)
-                    .map(|o| RuntimeEvent {
-                        kind: RuntimeEventKind::StdOut(o),
+                if let Some(output) = output.filter(|_| state.stdout.stream) {
+                    self.stream.push(RuntimeEvent {
+                        kind: RuntimeEventKind::StdOut(output),
                         ..event
-                    })
+                    });
+                }
             }
             RuntimeEventKind::StdErr(out) => {
                 let state = self.state(idx)?;
                 let output = state.stderr.write(output_bytes(out));
-                output
-                    .filter(|_| state.stderr.stream)
-                    .map(|o| RuntimeEvent {
-                        kind: RuntimeEventKind::StdErr(o),
+                if let Some(output) = output.filter(|_| state.stderr.stream) {
+                    self.stream.push(RuntimeEvent {
+                        kind: RuntimeEventKind::StdErr(output),
                         ..event
-                    })
+                    });
+                }
             }
-            RuntimeEventKind::Progress(_) => Some(event),
-        };
-
-        if let Some(evt) = stream_event {
-            if self.stream.initialized() {
-                self.stream
-                    .sender()
-                    .send(evt)
-                    .map_err(|e| Error::runtime(format!("output stream error: {:?}", e)))?;
-            }
+            RuntimeEventKind::Progress(_) => self.stream.push(event),
         }
         Ok(())
     }
@@ -239,57 +248,6 @@ impl Batch {
             self.results.extend(iter);
         }
         Ok(self.results.get_mut(idx).unwrap())
-    }
-}
-
-pub(crate) struct Broadcast<T: Clone> {
-    sender: Option<broadcast::Sender<T>>,
-}
-
-impl<T: Clone + Send + 'static> Broadcast<T> {
-    pub fn initialized(&self) -> bool {
-        self.sender.is_some()
-    }
-
-    pub fn sender(&mut self) -> &mut broadcast::Sender<T> {
-        if !self.initialized() {
-            self.initialize();
-        }
-        self.sender.as_mut().unwrap()
-    }
-
-    pub fn receiver(&mut self) -> mpsc::UnboundedReceiver<Result<T, Error>> {
-        let (tx, rx) = mpsc::unbounded::<Result<T, _>>();
-        let mut txc = tx.clone();
-        let receiver = self.sender().subscribe();
-        tokio::task::spawn_local(async move {
-            if let Err(e) = tokio_stream::wrappers::BroadcastStream::new(receiver)
-                .map_err(Error::runtime)
-                .forward(
-                    tx.sink_map_err(Error::runtime)
-                        .with(|v| futures::future::ready(Ok(Ok(v)))),
-                )
-                .await
-            {
-                let msg = format!("stream error: {}", e);
-                log::error!("Broadcast output error: {}", msg);
-                let _ = txc.send(Err::<T, _>(Error::runtime(msg))).await;
-            }
-        });
-        rx
-    }
-
-    fn initialize(&mut self) {
-        let (tx, rx) = broadcast::channel(16);
-        let receiver = tokio_stream::wrappers::BroadcastStream::new(rx);
-        tokio::task::spawn_local(receiver.for_each(|_| async {}));
-        self.sender = Some(tx);
-    }
-}
-
-impl<T: Clone> Default for Broadcast<T> {
-    fn default() -> Self {
-        Broadcast { sender: None }
     }
 }
 
@@ -374,6 +332,23 @@ impl std::fmt::Display for ExeUnitReport {
     }
 }
 
+/// Capture format of a command's stderr.
+fn stderr_format(command: &ExeScriptCommand) -> CaptureFormat {
+    let mode = match command {
+        ExeScriptCommand::Run {
+            capture: Some(capture),
+            ..
+        } => capture.stderr.as_ref(),
+        _ => None,
+    };
+    match mode {
+        Some(CaptureMode::AtEnd { format, .. }) | Some(CaptureMode::Stream { format, .. }) => {
+            format.clone().unwrap_or_default()
+        }
+        None => CaptureFormat::default(),
+    }
+}
+
 fn output_bytes(output: &CommandOutput) -> &[u8] {
     match output {
         CommandOutput::Bin(vec) => vec.as_slice(),
@@ -431,5 +406,91 @@ impl Deployment {
             .into_iter()
             .map(|(ip, id)| to_ip(ip.as_ref()).map(|ip| (ip, id)))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use futures::StreamExt;
+    use std::time::Duration;
+
+    fn batch() -> Batch {
+        let capture = Capture {
+            stdout: Some(CaptureMode::Stream {
+                limit: None,
+                format: Some(CaptureFormat::Bin),
+            }),
+            stderr: None,
+        };
+        let exec = Exec {
+            activity_id: "activity".to_string(),
+            batch_id: "batch".to_string(),
+            exe_script: vec![ExeScriptCommand::Run {
+                entry_point: "/bin/true".to_string(),
+                args: vec![],
+                capture: Some(capture),
+            }],
+            timeout: None,
+        };
+        Batch::new(exec, oneshot::channel().0)
+    }
+
+    fn stdout(i: usize) -> RuntimeEvent {
+        RuntimeEvent::stdout("batch".to_string(), 0, CommandOutput::Bin(vec![i as u8; 8]))
+    }
+
+    /// A burst of events handled before the forwarding task gets to run must
+    /// neither end the stream nor lose events.
+    #[actix_rt::test]
+    async fn burst_does_not_end_stream() {
+        let mut batch = batch();
+        let mut rx = batch.stream.reader();
+        for i in 0..200 {
+            batch.handle_event(stdout(i)).unwrap();
+        }
+        let mut received = Vec::new();
+        while received.len() < 200 * 8 {
+            let event = tokio::time::timeout(Duration::from_secs(5), rx.next())
+                .await
+                .expect("stream stalled")
+                .expect("stream ended");
+            match event.kind {
+                RuntimeEventKind::StdOut(CommandOutput::Bin(bytes)) => received.extend(bytes),
+                other => panic!("unexpected event: {:?}", other),
+            }
+        }
+        let expected: Vec<u8> = (0..200).flat_map(|i| vec![i as u8; 8]).collect();
+        assert_eq!(received, expected);
+    }
+
+    /// Events of the batch handled before anybody opened the stream are
+    /// delivered to the first reader.
+    #[actix_rt::test]
+    async fn events_before_reader_are_replayed() {
+        let mut batch = batch();
+        let command = batch.exec.exe_script[0].clone();
+        batch
+            .handle_event(RuntimeEvent::started("batch".to_string(), 0, command))
+            .unwrap();
+        batch.handle_event(stdout(1)).unwrap();
+        batch
+            .handle_event(RuntimeEvent::finished("batch".to_string(), 0, 0, None))
+            .unwrap();
+
+        let mut rx = batch.stream.reader();
+        for expected in ["started", "stdout", "finished"] {
+            let event = tokio::time::timeout(Duration::from_secs(1), rx.next())
+                .await
+                .unwrap_or_else(|_| panic!("{} event was not delivered", expected))
+                .unwrap();
+            let kind = serde_json::to_value(&event.kind).unwrap();
+            assert!(
+                kind.get(expected).is_some(),
+                "expected {}: {}",
+                expected,
+                kind
+            );
+        }
     }
 }

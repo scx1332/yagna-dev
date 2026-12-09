@@ -15,7 +15,7 @@ use ya_service_bus::{Error as RpcError, RpcEnvelope, RpcStreamCall};
 
 use crate::error::Error;
 use crate::manifest::{ManifestValidatorExt, ScriptValidator};
-use crate::message::GetBatchResults;
+use crate::message::{EventSender, GetBatchResults};
 use crate::runtime::Runtime;
 use crate::{ExeUnit, RuntimeRef};
 
@@ -69,13 +69,15 @@ impl<R: Runtime> Handler<RpcEnvelope<Exec>> for ExeUnit<R> {
 
         let (tx, rx) = oneshot::channel();
         self.state.start_batch(msg.clone(), tx);
+        let gate = self.state.batches.get(&batch_id).map(|b| b.stream.gate());
+        let events = EventSender::new(self.events.tx.clone(), gate);
 
         RuntimeRef::from_ctx(ctx)
             .exec(
                 msg,
                 self.runtime.clone(),
                 self.transfers.clone(),
-                self.events.tx.clone(),
+                events,
                 rx,
             )
             .into_actor(self)
@@ -176,6 +178,8 @@ impl<R: Runtime> Handler<RpcEnvelope<GetExecBatchResults>> for ExeUnit<R> {
                 return ActorResponse::reply(Err(err));
             }
         };
+        // A requestor that polls is not expected to stream the batch as well.
+        batch.stream.expect_no_reader();
         let await_idx = match batch.exec.exe_script.len() {
             0 => return ActorResponse::reply(Ok(Vec::new())),
             len => msg.command_index.unwrap_or(len - 1),
@@ -220,7 +224,7 @@ impl<R: Runtime> Handler<RpcStreamCall<StreamExecBatchResults>> for ExeUnit<R> {
         if let Err(e) = self.ctx.verify_request(&msg.caller, &msg.body.activity_id) {
             return ActorResponse::reply(Err(RpcError::GsbBadRequest(e.to_string())));
         }
-        let batch = match self.state.batches.get_mut(&msg.body.batch_id) {
+        let batch = match self.state.batches.get(&msg.body.batch_id) {
             Some(batch) => batch,
             _ => {
                 let msg = format!("Unknown batch: {}", msg.body.batch_id);
@@ -228,15 +232,17 @@ impl<R: Runtime> Handler<RpcStreamCall<StreamExecBatchResults>> for ExeUnit<R> {
             }
         };
 
-        let rx = batch.stream.receiver().map(|r| match r {
-            Ok(v) => Ok::<_, RpcError>(Ok(v)),
-            Err(e) => Ok::<_, RpcError>(Err(RpcMessageError::Service(e.to_string()))),
-        });
+        // Waits in the reply sink when the caller does not take more, which
+        // holds the batch's commands back (see `crate::output::stream`).
+        let events = batch
+            .stream
+            .reader()
+            .map(|event| Ok::<_, RpcError>(Ok(event)));
         let reply = msg
             .reply
             .sink_map_err(|e| RpcError::GsbFailure(e.to_string()));
 
-        ActorResponse::r#async(async move { rx.forward(reply).await }.into_actor(self))
+        ActorResponse::r#async(async move { events.forward(reply).await }.into_actor(self))
     }
 }
 
