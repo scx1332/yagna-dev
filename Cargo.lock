@@ -1246,7 +1246,7 @@ dependencies = [
  "cap-primitives",
  "cap-std",
  "io-lifetimes 3.0.1",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.1",
 ]
 
 [[package]]
@@ -1263,7 +1263,7 @@ dependencies = [
  "maybe-owned",
  "rustix 1.1.2",
  "rustix-linux-procfs",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.1",
  "winx",
 ]
 
@@ -2086,7 +2086,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2946,7 +2946,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.1",
 ]
 
 [[package]]
@@ -4210,7 +4210,7 @@ dependencies = [
  "httpdate",
  "itoa",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.4.10",
  "tokio",
  "tower-service",
  "tracing",
@@ -4300,7 +4300,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.6.0",
  "tokio",
  "tower-service",
  "tracing",
@@ -5975,7 +5975,7 @@ dependencies = [
  "pin-project-lite",
  "rustc-hash",
  "rustls 0.23.48",
- "socket2 0.5.10",
+ "socket2 0.6.0",
  "thiserror 2.0.17",
  "tokio",
  "tokio-stream",
@@ -6017,7 +6017,7 @@ checksum = "347908018c1d53a09dc2ba512d74414e030f45c791467b69dae6b1aead2160dc"
 dependencies = [
  "cfg_aliases",
  "libc",
- "socket2 0.5.10",
+ "socket2 0.6.0",
  "tracing",
  "windows-sys 0.61.1",
 ]
@@ -6052,7 +6052,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.1",
 ]
 
 [[package]]
@@ -6176,7 +6176,7 @@ version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "680998035259dcfcafe653688bf2aa6d3e2dc05e98be6ab46afb089dc84f1df8"
 dependencies = [
- "proc-macro-crate 1.3.1",
+ "proc-macro-crate 3.4.0",
  "proc-macro2",
  "quote",
  "syn 2.0.106",
@@ -7072,7 +7072,7 @@ checksum = "22505a5c94da8e3b7c2996394d1c933236c4d743e81a410bcca4e6989fc066a4"
 dependencies = [
  "bytes 1.11.1",
  "heck 0.5.0",
- "itertools 0.10.5",
+ "itertools 0.11.0",
  "log",
  "multimap",
  "once_cell",
@@ -7105,7 +7105,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81bddcdb20abf9501610992b6759a4c888aef7d1a7247ef75e2404275ac24af1"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools 0.11.0",
  "proc-macro2",
  "quote",
  "syn 2.0.106",
@@ -7850,7 +7850,7 @@ dependencies = [
  "errno 0.3.14",
  "libc",
  "linux-raw-sys 0.11.0",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.1",
 ]
 
 [[package]]
@@ -7965,7 +7965,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.1",
 ]
 
 [[package]]
@@ -8532,7 +8532,7 @@ version = "0.5.1"
 source = "git+https://github.com/golemfactory/serial_test.git?branch=actix_rt_test#6a9176a54cab7e3682a05dbac3741812b221a8c5"
 dependencies = [
  "lazy_static",
- "parking_lot 0.11.2",
+ "parking_lot 0.10.2",
  "serial_test_derive 0.5.1 (git+https://github.com/golemfactory/serial_test.git?branch=actix_rt_test)",
 ]
 
@@ -8542,7 +8542,7 @@ version = "0.5.1"
 source = "git+https://github.com/tworec/serial_test.git?branch=actix_rt_test#6a9176a54cab7e3682a05dbac3741812b221a8c5"
 dependencies = [
  "lazy_static",
- "parking_lot 0.11.2",
+ "parking_lot 0.10.2",
  "serial_test_derive 0.5.1 (git+https://github.com/tworec/serial_test.git?branch=actix_rt_test)",
 ]
 
@@ -9608,7 +9608,7 @@ dependencies = [
  "getrandom 0.3.3",
  "once_cell",
  "rustix 1.1.2",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.1",
 ]
 
 [[package]]
@@ -12687,7 +12687,7 @@ dependencies = [
 [[package]]
 name = "ya-sb-proto"
 version = "0.6.2"
-source = "git+https://github.com/golemfactory/ya-service-bus.git?rev=31a965ffdb69aa5e9e93a260b92fcee9ea4e3276#31a965ffdb69aa5e9e93a260b92fcee9ea4e3276"
+source = "git+https://github.com/scx1332/ya-service-bus.git?rev=c5e935e65460e59627c4bebd495be7ec4b495b7f#c5e935e65460e59627c4bebd495be7ec4b495b7f"
 dependencies = [
  "bytes 1.11.1",
  "directories",
@@ -12702,7 +12702,7 @@ dependencies = [
 [[package]]
 name = "ya-sb-router"
 version = "0.6.4"
-source = "git+https://github.com/golemfactory/ya-service-bus.git?rev=31a965ffdb69aa5e9e93a260b92fcee9ea4e3276#31a965ffdb69aa5e9e93a260b92fcee9ea4e3276"
+source = "git+https://github.com/scx1332/ya-service-bus.git?rev=c5e935e65460e59627c4bebd495be7ec4b495b7f#c5e935e65460e59627c4bebd495be7ec4b495b7f"
 dependencies = [
  "actix",
  "actix-files",
@@ -12736,7 +12736,7 @@ dependencies = [
 [[package]]
 name = "ya-sb-util"
 version = "0.5.1"
-source = "git+https://github.com/golemfactory/ya-service-bus.git?rev=31a965ffdb69aa5e9e93a260b92fcee9ea4e3276#31a965ffdb69aa5e9e93a260b92fcee9ea4e3276"
+source = "git+https://github.com/scx1332/ya-service-bus.git?rev=c5e935e65460e59627c4bebd495be7ec4b495b7f#c5e935e65460e59627c4bebd495be7ec4b495b7f"
 dependencies = [
  "actix",
  "bitflags 1.3.2",
@@ -12821,7 +12821,7 @@ dependencies = [
 [[package]]
 name = "ya-service-bus"
 version = "0.7.3"
-source = "git+https://github.com/golemfactory/ya-service-bus.git?rev=31a965ffdb69aa5e9e93a260b92fcee9ea4e3276#31a965ffdb69aa5e9e93a260b92fcee9ea4e3276"
+source = "git+https://github.com/scx1332/ya-service-bus.git?rev=c5e935e65460e59627c4bebd495be7ec4b495b7f#c5e935e65460e59627c4bebd495be7ec4b495b7f"
 dependencies = [
  "actix",
  "flexbuffers",

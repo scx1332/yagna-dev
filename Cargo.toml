@@ -351,10 +351,10 @@ ya-framework-basic.path = "test-utils/test-framework/framework-basic"
 ya-framework-mocks.path = "test-utils/test-framework/framework-mocks"
 
 [patch.crates-io]
-ya-service-bus = { git = "https://github.com/golemfactory/ya-service-bus.git", rev = "31a965ffdb69aa5e9e93a260b92fcee9ea4e3276" }
-ya-sb-router = { git = "https://github.com/golemfactory/ya-service-bus.git", rev = "31a965ffdb69aa5e9e93a260b92fcee9ea4e3276" }
-ya-sb-proto = { git = "https://github.com/golemfactory/ya-service-bus.git", rev = "31a965ffdb69aa5e9e93a260b92fcee9ea4e3276" }
-ya-sb-util = { git = "https://github.com/golemfactory/ya-service-bus.git", rev = "31a965ffdb69aa5e9e93a260b92fcee9ea4e3276" }
+ya-service-bus = { git = "https://github.com/scx1332/ya-service-bus.git", rev = "c5e935e65460e59627c4bebd495be7ec4b495b7f" }
+ya-sb-router = { git = "https://github.com/scx1332/ya-service-bus.git", rev = "c5e935e65460e59627c4bebd495be7ec4b495b7f" }
+ya-sb-proto = { git = "https://github.com/scx1332/ya-service-bus.git", rev = "c5e935e65460e59627c4bebd495be7ec4b495b7f" }
+ya-sb-util = { git = "https://github.com/scx1332/ya-service-bus.git", rev = "c5e935e65460e59627c4bebd495be7ec4b495b7f" }
 ya-client = { git = "https://github.com/golemfactory/ya-client.git", rev = "41e7d99048dc04f8e3de4a8b86273926d71872c9" }
 ya-client-model = { git = "https://github.com/golemfactory/ya-client.git", rev = "41e7d99048dc04f8e3de4a8b86273926d71872c9" }
 golem-certificate = { git = "https://github.com/golemfactory/golem-certificate.git", rev = "f2d7514c18fc066e9cfb796090b90f5b27cfe1c6" }

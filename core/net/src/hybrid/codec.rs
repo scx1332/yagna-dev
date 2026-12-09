@@ -81,6 +81,7 @@ pub(crate) fn encode_request(
         request_id,
         data,
         no_reply,
+        ..Default::default()
     });
     Ok(encode_message(message)?)
 }
@@ -100,6 +101,7 @@ pub(crate) fn encode_error(
         code,
         reply_type: ya_sb_proto::CallReplyType::Full as i32,
         data: error.to_string().into_bytes(),
+        ..Default::default()
     });
     Ok(encode_message(message)?)
 }
@@ -116,6 +118,7 @@ pub(crate) fn reply_ok(request_id: impl ToString, chunk: ResponseChunk) -> GsbMe
         code: ya_sb_proto::CallReplyCode::CallReplyOk as i32,
         reply_type,
         data: chunk.into_bytes(),
+        ..Default::default()
     })
 }
 
@@ -125,6 +128,7 @@ pub(crate) fn reply_err(request_id: impl ToString, err: impl ToString) -> GsbMes
         code: ya_sb_proto::CallReplyCode::CallReplyBadRequest as i32,
         reply_type: ya_sb_proto::CallReplyType::Full as i32,
         data: err.to_string().into_bytes(),
+        ..Default::default()
     })
 }
 
@@ -134,6 +138,7 @@ pub(crate) fn reply_eos(request_id: impl ToString) -> GsbMessage {
         code: ya_sb_proto::CallReplyCode::CallReplyOk as i32,
         reply_type: ya_sb_proto::CallReplyType::Full as i32,
         data: vec![],
+        ..Default::default()
     })
 }
 
@@ -153,6 +158,7 @@ mod tests {
             code: ya_sb_proto::CallReplyCode::CallReplyBadRequest as i32,
             reply_type: ya_sb_proto::CallReplyType::Full as i32,
             data: "err".to_string().into_bytes(),
+            ..Default::default()
         });
         let encoded = encode_message(msg.clone()).unwrap();
 
