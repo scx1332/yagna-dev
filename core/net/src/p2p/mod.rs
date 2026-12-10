@@ -58,7 +58,15 @@
 //! (`BroadcastRequest`) get no answer. All channels (`/net`, `/udp/net`,
 //! `/transfer/net` and their `/from` forms) use the same reliable streams;
 //! every call has a stream of its own, so a large transfer does not hold up
-//! other calls.
+//! other calls. The exception are pushes on the unreliable channel
+//! (`/udp/...`, the VPN's packets): those of one (caller, callee) pair go,
+//! in order, over one long-lived stream that starts with
+//! [`transport::PUSH_PREAMBLE`] and carries one `CallRequest` frame per
+//! push. A stream per packet let packets overtake each other, which TCP
+//! inside the VPN treats as loss.
+//! The receiver hands them to the local bus one by one, each once the one
+//! before it was taken: handed over at once, pushes that found the VPN
+//! actor's mailbox full overtook each other again.
 //!
 //! # Broadcasts
 //!

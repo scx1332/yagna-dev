@@ -551,7 +551,7 @@ impl Handler<DisconnectRaw> for Vpn {
 impl Handler<Packet> for Vpn {
     type Result = ActorResponse<Self, Result<()>>;
 
-    fn handle(&mut self, pkt: Packet, ctx: &mut Self::Context) -> Self::Result {
+    fn handle(&mut self, pkt: Packet, _: &mut Self::Context) -> Self::Result {
         match self.connections_tcp.get(&pkt.meta.into()).cloned() {
             Some(connection) => {
                 // packet tracing is also done when the packet data is no longer available,
@@ -573,8 +573,14 @@ impl Handler<Packet> for Vpn {
                     })
                     .map_err(|e| Error::Other(e.to_string()));
 
-                ctx.spawn(fut.into_actor(self).map(move |result, this, ctx| {
-                    if let Err(e) = result {
+                // Replied to once the data is queued in the stack. The sender
+                // (`VpnWebSocket::forward`) waits for the reply before the
+                // next packet, so the data of a connection enters the stack
+                // in order. Spawned without waiting, two sends could start
+                // in either order (the actor polls its futures out of
+                // spawn order) and corrupt the byte stream.
+                ActorResponse::r#async(fut.into_actor(self).map(move |result, this, ctx| {
+                    if let Err(e) = &result {
                         log::warn!(
                             "[vpn: {}] error while sending egress Packet to stack at remote: {} err: {}",
                             connection.stack_connection.meta.remote,
@@ -587,8 +593,8 @@ impl Handler<Packet> for Vpn {
                             reason: DisconnectReason::ConnectionError,
                         });
                     }
-                }));
-                ActorResponse::reply(Ok(()))
+                    result
+                }))
             }
             None => ActorResponse::reply(Err(Error::ConnectionError(format!(
                 "no connection to remote: {:?}",

@@ -266,6 +266,8 @@ impl VpnWebSocket {
         })
         .into_actor(self)
         .map(move |result, this, ctx| {
+            // The packet waited for the stack, not for the client.
+            this.heartbeat = Instant::now();
             if result.is_err() {
                 log::error!("VPN WebSocket: VPN {} no longer exists", this.network_id);
                 let _ = ctx.address().do_send(Shutdown {});

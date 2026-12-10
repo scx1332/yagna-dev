@@ -4,7 +4,7 @@
 //! (see the module docs of `p2p`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
@@ -85,6 +85,8 @@ pub(super) struct P2pNet {
     inner: Rc<Inner>,
 }
 
+type PushQueues = HashMap<(NodeId, NodeId), mpsc::Sender<Vec<u8>>>;
+
 struct Inner {
     rt: Handle,
     ep: Endpoint,
@@ -96,6 +98,8 @@ struct Inner {
     ids: RefCell<HashSet<NodeId>>,
     bcast: BCastService,
     data: Arc<DataChannel>,
+    /// Queues of the push streams of the unreliable channel, by (from, to).
+    pushes: RefCell<PushQueues>,
     closed: Cell<bool>,
 }
 
@@ -181,13 +185,43 @@ impl P2pNet {
     }
 
     fn push_remote(&self, from: NodeId, to: NodeId, address: String, msg: &[u8]) {
+        let ordered = address.starts_with("/udp/");
         match encode_request(from, address, msg, true) {
+            Ok(request) if ordered => self.push_ordered(from, to, request),
             Ok(request) => {
                 self.inner
                     .rt
                     .spawn(transport::call(self.endpoint(), from, to, request, None));
             }
             Err(e) => log::debug!("Net: push to {to} not sent: {e}"),
+        }
+    }
+
+    /// A push of the unreliable channel (`/udp`, the VPN's packets): queued
+    /// for the push stream to `to`, which keeps the order; dropped if the
+    /// queue is full.
+    fn push_ordered(&self, from: NodeId, to: NodeId, mut request: Vec<u8>) {
+        let mut pushes = self.inner.pushes.borrow_mut();
+        // A second round if the stream's task had ended (idle).
+        for _ in 0..2 {
+            let tx = pushes.entry((from, to)).or_insert_with(|| {
+                let (tx, rx) = mpsc::channel(transport::PUSH_QUEUE);
+                self.inner
+                    .rt
+                    .spawn(transport::push_stream(self.endpoint(), from, to, rx));
+                tx
+            });
+            match tx.try_send(request) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    log::trace!("Net: push queue to {to} full, push dropped");
+                    return;
+                }
+                Err(mpsc::error::TrySendError::Closed(r)) => {
+                    pushes.remove(&(from, to));
+                    request = r;
+                }
+            }
         }
     }
 }
@@ -377,6 +411,7 @@ pub(super) async fn start_network(config: Arc<Config>, rt: Handle) -> anyhow::Re
             ids: RefCell::new(ids.all),
             bcast: BCastService::default(),
             data,
+            pushes: RefCell::new(HashMap::new()),
             closed: Cell::new(false),
         }),
     };
@@ -539,6 +574,19 @@ fn push_local(caller: NodeId, address: String, msg: &[u8]) {
     });
 }
 
+/// Delivers the pushes of one push stream in the order they came, each
+/// once the one before it is taken. Handed over without waiting, a push
+/// that finds the handler's mailbox full is queued later than the pushes
+/// after it, and the VPN's TCP takes the gap for loss.
+async fn deliver_pushes(caller: NodeId, mut pushes: mpsc::Receiver<(String, Vec<u8>)>) {
+    let from = caller.to_string();
+    while let Some((address, data)) = pushes.recv().await {
+        if let Err(e) = local_bus::push(&address, &from, &data).await {
+            log::debug!("Net: push from {caller} to {address} failed: {e}");
+        }
+    }
+}
+
 fn call_stream_local(from: NodeId, address: &str, msg: &[u8]) -> LocalBoxStream<'static, Reply> {
     match public_address(address) {
         Some((_, local)) => with_eos(local_bus::call_stream(&local, &from.to_string(), msg)),
@@ -584,6 +632,9 @@ async fn dispatch_incoming(net: P2pNet, mut rx: mpsc::Receiver<Incoming>) {
                 address,
                 data,
             } => push_local(caller, address, &data),
+            Incoming::Pushes { caller, pushes } => {
+                tokio::task::spawn_local(deliver_pushes(caller, pushes));
+            }
             Incoming::Broadcast {
                 caller,
                 topic,
@@ -778,6 +829,60 @@ async fn refresh_identities(net: &P2pNet) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use actix::prelude::*;
+    use ya_service_bus::RpcRawCall;
+
+    /// Records the first 4 bytes (big-endian) of each raw call it takes,
+    /// slower than they come.
+    struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<u32>>>);
+
+    impl Actor for Recorder {
+        type Context = actix::Context<Self>;
+    }
+
+    impl Handler<RpcRawCall> for Recorder {
+        type Result = Result<Vec<u8>, Error>;
+
+        fn handle(&mut self, msg: RpcRawCall, _: &mut Self::Context) -> Self::Result {
+            std::thread::sleep(std::time::Duration::from_micros(20));
+            let n = u32::from_be_bytes([msg.body[0], msg.body[1], msg.body[2], msg.body[3]]);
+            self.0.lock().unwrap().push(n);
+            Ok(Vec::new())
+        }
+    }
+
+    /// The pushes of a push stream reach an actor of another thread (as the
+    /// VPN's is) in the order they came, also when its mailbox is full.
+    #[actix::test]
+    async fn pushes_reach_an_actor_in_order() {
+        const N: u32 = 2000;
+        let address = "/public/test-ordered-pushes/raw";
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = got.clone();
+        let arbiter = Arbiter::new();
+        let recorder = Recorder::start_in_arbiter(&arbiter.handle(), move |_| Recorder(record));
+        ya_service_bus::actix_rpc::bind_raw(address, recorder.recipient());
+        let caller: NodeId = "0x95369fc6fd02afeca110b9c32a21fb8ad899ee0a"
+            .parse()
+            .unwrap();
+
+        let (tx, rx) = mpsc::channel(64);
+        let delivery = tokio::task::spawn_local(deliver_pushes(caller, rx));
+        for i in 0..N {
+            let push = (address.to_string(), i.to_be_bytes().to_vec());
+            tx.send(push).await.unwrap();
+        }
+        drop(tx);
+        delivery.await.unwrap();
+        for _ in 0..250 {
+            if got.lock().unwrap().len() >= N as usize {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(*got.lock().unwrap(), (0..N).collect::<Vec<_>>());
+        arbiter.stop();
+    }
 
     #[test]
     fn public_address_of_all_channels() {

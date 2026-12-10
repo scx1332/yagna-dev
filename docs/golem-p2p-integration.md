@@ -35,7 +35,7 @@ Scope following decision 4, confirmed by the owner on 2026-12-06.
 | Backend | A third `NetType` next to `central` and `hybrid`, in `core/net/src/p2p/`, selected with `YA_NET_TYPE`. ya-relay code stays untouched until the new backend works. |
 | Reliable GSB calls | Unary, streaming and no-reply calls on `/net` and `/from`: one QUIC stream per call, framed with the existing codec of the hybrid backend. |
 | Transfer channel | `/transfer/...` over the same streams. Each call has its own stream, so a separate connection is not needed. |
-| Unreliable channel, VPN | `/udp/...` over the same reliable streams, as the `central` backend does. VPN works, with lower performance under packet loss. No datagram API. |
+| Unreliable channel, VPN | `/udp/...` over reliable streams, as the `central` backend does: the pushes of one (caller, callee) pair go in order over one stream, so VPN packets are not reordered. VPN works, with lower performance under packet loss. No datagram API. |
 | Broadcast | Market broadcasts go to neighbours returned by the directory, chosen as the relay server chooses them today. The neighbours query is an option of the golem-p2p directory, off by default: a directory does not list its nodes unless its operator turns that on. The directories of this network turn it on. It is needed for now; another way to find neighbours may replace it later. |
 | Identities | Default identity and unlocked aliases; lock and unlock events update the node record. |
 | Caller identity | `IncomingStream::from()`, verified by golem-p2p against the peer's signed record. |
@@ -145,8 +145,11 @@ Placeholders that later stages replace:
   reachable, so most nodes will send to 30.
 * A locked default identity fails the start; a new default identity needs a
   restart (stage 3).
-* Each no-reply push, so each VPN packet, is a stream of its own, and pushes
-  can overtake each other. VPN traffic has not been measured.
+* Pushes on the unreliable channel (`/udp/...`, the VPN's packets) of one
+  (caller, callee) pair share one ordered stream (preamble `D7 47 55 01`,
+  then one `CallRequest` frame per push); up to 1024 wait for it, more are
+  dropped. The receiver delivers them locally one by one, in order. Other
+  no-reply pushes are still a stream each.
 * `yagna net sockets` is not implemented; `status` reports no rates, sessions
   no age.
 

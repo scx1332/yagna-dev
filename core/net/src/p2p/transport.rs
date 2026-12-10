@@ -27,6 +27,18 @@ pub(super) const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// read it (as `golem_p2p::IncomingStream::respond` does).
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// First 4 bytes of a push stream ([`push_stream`]): never the length of a
+/// GSB frame (above [`MAX_MESSAGE_SIZE`]), and not the data channel's
+/// preamble.
+pub(super) const PUSH_PREAMBLE: [u8; 4] = [0xD7, b'G', b'U', 0x01];
+
+/// Pushes of the unreliable channel waiting for their push stream; more are
+/// dropped, as by a full UDP socket buffer.
+pub(super) const PUSH_QUEUE: usize = 1024;
+
+/// A push stream unused for this long is finished and its task ends.
+const PUSH_IDLE: Duration = Duration::from_secs(60);
+
 /// One reply chunk of a GSB call, or the call's error.
 pub(super) type Reply = Result<ResponseChunk, Error>;
 
@@ -44,6 +56,12 @@ pub(super) enum Incoming {
         caller: NodeId,
         address: String,
         data: Vec<u8>,
+    },
+    /// The pushes of one push stream, `(address, data)`, to be delivered
+    /// in the order they came.
+    Pushes {
+        caller: NodeId,
+        pushes: mpsc::Receiver<(String, Vec<u8>)>,
     },
     Broadcast {
         caller: NodeId,
@@ -151,6 +169,79 @@ async fn exchange(
             return Ok(());
         }
     }
+}
+
+/// Sends the pushes (encoded no-reply `CallRequest` frames) of the
+/// unreliable channel from `from` to `to`, in the order they come, over one
+/// stream that starts with [`PUSH_PREAMBLE`]. One stream per call would let
+/// QUIC and both endpoints' per-stream tasks reorder them, and TCP inside
+/// the VPN takes reordered segments for lost ones.
+///
+/// Unreliable like the channel: a push that cannot be written (no
+/// connection, the stream broke) is dropped and the next one opens a new
+/// stream. Ends when `rx` closes or after [`PUSH_IDLE`] without pushes.
+pub(super) async fn push_stream(
+    ep: Endpoint,
+    from: NodeId,
+    to: NodeId,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) {
+    let mut streams: Option<CallStreams> = None;
+    let mut closing = false;
+    loop {
+        let frame = if closing {
+            rx.recv().await
+        } else {
+            match tokio::time::timeout(PUSH_IDLE, rx.recv()).await {
+                Ok(frame) => frame,
+                Err(_) => {
+                    // Idle: take no more, send what came in meanwhile.
+                    rx.close();
+                    closing = true;
+                    continue;
+                }
+            }
+        };
+        let Some(frame) = frame else { break };
+        if streams.is_none() {
+            match open_push_stream(&ep, from, to).await {
+                Ok(s) => streams = Some(s),
+                Err(e) => {
+                    log::debug!("Net: push stream {from} -> {to}: {e}, push dropped");
+                    continue;
+                }
+            }
+        }
+        if let Some(s) = streams.as_mut() {
+            if let Err(e) = s.send.write_all(&frame).await {
+                log::debug!("Net: push stream {from} -> {to} broke: {e}, push dropped");
+                streams = None;
+            }
+        }
+    }
+    if let Some(mut s) = streams {
+        if s.send.finish().is_ok() {
+            s.done = true;
+        }
+    }
+}
+
+async fn open_push_stream(ep: &Endpoint, from: NodeId, to: NodeId) -> Result<CallStreams, Error> {
+    let (send, recv) = ep
+        .open_bi_from(to_p2p(from), to_p2p(to))
+        .await
+        .map_err(|e| Error::GsbFailure(format!("unable to reach {to}: {e}")))?;
+    let mut streams = CallStreams {
+        send,
+        recv,
+        done: false,
+    };
+    streams
+        .send
+        .write_all(&PUSH_PREAMBLE)
+        .await
+        .map_err(|e| Error::GsbFailure(e.to_string()))?;
+    Ok(streams)
 }
 
 fn reply_error(to: NodeId, e: impl std::fmt::Display) -> Error {
@@ -261,6 +352,12 @@ async fn serve_stream(
                 })
             };
             match data::route(data.enabled(), &prefix, is_data_peer) {
+                Route::Gsb if prefix == PUSH_PREAMBLE => {
+                    // Nothing goes back on a push stream.
+                    let _ = send.finish();
+                    serve_pushes(caller, to, recv, to_net).await;
+                    return;
+                }
                 Route::Gsb => read_frame_after(prefix, &mut recv).await.map(Some),
                 Route::Data => {
                     if let Some((conn, peer)) = conn {
@@ -321,20 +418,14 @@ async fn serve_stream(
     }
 }
 
-async fn serve_call(
-    request: ya_sb_proto::CallRequest,
+/// The local `/public/...` address a request from `caller` to `to` is for,
+/// if the request names both as the stream does.
+fn checked_address(
+    request: &ya_sb_proto::CallRequest,
     caller: NodeId,
     to: NodeId,
-    mut send: SendStream,
-    to_net: mpsc::Sender<Incoming>,
-) {
-    let request_id = request.request_id;
-    log::trace!(
-        "Net: request {request_id} from {caller} to {}, no_reply: {}",
-        request.address,
-        request.no_reply
-    );
-    let checked = match super::service::public_address(&request.address) {
+) -> Result<String, String> {
+    match super::service::public_address(&request.address) {
         Some((id, address)) if id == to => match request.caller.parse::<NodeId>() {
             Ok(id) if id == caller => Ok(address),
             _ => Err(format!(
@@ -343,7 +434,67 @@ async fn serve_call(
             )),
         },
         _ => Err(format!("Unknown address: {}", request.address)),
-    };
+    }
+}
+
+/// Reads the pushes of a push stream ([`push_stream`]) after its preamble
+/// and hands them to the net thread in order, until the stream ends.
+async fn serve_pushes(
+    caller: NodeId,
+    to: NodeId,
+    mut recv: RecvStream,
+    to_net: mpsc::Sender<Incoming>,
+) {
+    let (pushes, rx) = mpsc::channel(PUSH_QUEUE);
+    if to_net
+        .send(Incoming::Pushes { caller, pushes: rx })
+        .await
+        .is_err()
+    {
+        return;
+    }
+    loop {
+        let frame = match read_frame(&mut recv).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return,
+            Err(e) => {
+                log::debug!("Net: push stream from {caller} failed: {e}");
+                return;
+            }
+        };
+        let request = match codec::decode_message(&frame) {
+            Ok(Some(GsbMessage::CallRequest(request))) if request.no_reply => request,
+            _ => {
+                log::debug!("Net: invalid message on the push stream from {caller}");
+                let _ = recv.stop(codes::PROTOCOL);
+                return;
+            }
+        };
+        match checked_address(&request, caller, to) {
+            Ok(address) => {
+                if pushes.send((address, request.data)).await.is_err() {
+                    return;
+                }
+            }
+            Err(e) => log::debug!("Net: push from {caller} refused: {e}"),
+        }
+    }
+}
+
+async fn serve_call(
+    request: ya_sb_proto::CallRequest,
+    caller: NodeId,
+    to: NodeId,
+    mut send: SendStream,
+    to_net: mpsc::Sender<Incoming>,
+) {
+    let checked = checked_address(&request, caller, to);
+    let request_id = request.request_id;
+    log::trace!(
+        "Net: request {request_id} from {caller} to {}, no_reply: {}",
+        request.address,
+        request.no_reply
+    );
 
     if request.no_reply {
         match checked {
@@ -420,4 +571,124 @@ async fn serve_call(
     }
     let _ = send.finish();
     let _ = tokio::time::timeout(DRAIN_TIMEOUT, send.stopped()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use golem_p2p::{Identities, InMemorySigner, MemoryDiscovery, TransportMode};
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    async fn endpoint(signer: &InMemorySigner, discovery: &MemoryDiscovery) -> Endpoint {
+        Endpoint::builder(signer.clone(), Identities::new(signer.generate()))
+            .transport_mode(TransportMode::DirectOnly)
+            .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .discovery(discovery.clone())
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    /// Pushes of the unreliable channel arrive complete and in order, on one
+    /// stream, also when the sender queues them faster than they go out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn push_stream_keeps_the_order() {
+        const N: u32 = 3000;
+        let signer = InMemorySigner::new();
+        let discovery = MemoryDiscovery::new();
+        let (a, b) = (
+            endpoint(&signer, &discovery).await,
+            endpoint(&signer, &discovery).await,
+        );
+        let (from, to) = (from_p2p(a.node_id()), from_p2p(b.node_id()));
+
+        let (net_tx, mut net_rx) = mpsc::channel(256);
+        let b2 = b.clone();
+        let server = tokio::spawn(async move {
+            let incoming = b2.accept().await.unwrap();
+            let (caller, callee) = (from_p2p(incoming.from()), from_p2p(incoming.to()));
+            let (_send, mut recv) = incoming.into_streams();
+            assert_eq!(read_prefix(&mut recv).await.unwrap(), Some(PUSH_PREAMBLE));
+            serve_pushes(caller, callee, recv, net_tx).await;
+        });
+
+        let (tx, rx) = mpsc::channel(N as usize);
+        let sender = tokio::spawn(push_stream(a.clone(), from, to, rx));
+        let address = format!("/udp/net/{to}/vpn/n1/raw");
+        for i in 0..N {
+            let packet = [i.to_be_bytes().to_vec(), vec![7u8; 1400]].concat();
+            let frame =
+                codec::encode_request(from, address.clone(), i.to_string(), packet, true).unwrap();
+            tx.try_send(frame).unwrap();
+        }
+        drop(tx);
+
+        let mut pushes = match net_rx.recv().await {
+            Some(Incoming::Pushes { caller, pushes }) => {
+                assert_eq!(caller, from);
+                pushes
+            }
+            _ => panic!("not a push stream"),
+        };
+        for i in 0..N {
+            let (address, data) = tokio::time::timeout(Duration::from_secs(20), pushes.recv())
+                .await
+                .expect("push not delivered")
+                .unwrap();
+            assert_eq!(address, "/public/vpn/n1/raw");
+            assert_eq!(data[..4], i.to_be_bytes(), "push {i} out of order");
+            assert_eq!(data.len(), 1404);
+        }
+        sender.await.unwrap();
+        // The sender finished the stream once its queue closed.
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pushes.recv().await.is_none());
+        assert!(net_rx.recv().await.is_none());
+        a.close().await;
+        b.close().await;
+    }
+
+    /// A push whose address names another node than the stream is skipped;
+    /// the stream goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn push_stream_skips_misaddressed_pushes() {
+        let signer = InMemorySigner::new();
+        let discovery = MemoryDiscovery::new();
+        let (a, b) = (
+            endpoint(&signer, &discovery).await,
+            endpoint(&signer, &discovery).await,
+        );
+        let (from, to) = (from_p2p(a.node_id()), from_p2p(b.node_id()));
+        let (net_tx, mut net_rx) = mpsc::channel(16);
+        let b2 = b.clone();
+        tokio::spawn(async move {
+            let incoming = b2.accept().await.unwrap();
+            let (caller, callee) = (from_p2p(incoming.from()), from_p2p(incoming.to()));
+            let (_send, mut recv) = incoming.into_streams();
+            read_prefix(&mut recv).await.unwrap();
+            serve_pushes(caller, callee, recv, net_tx).await;
+        });
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(push_stream(a.clone(), from, to, rx));
+        let push = |to: NodeId, n: u8| {
+            codec::encode_request(from, format!("/udp/net/{to}/x"), "1".into(), vec![n], true)
+                .unwrap()
+        };
+        tx.send(push(from, 1)).await.unwrap();
+        tx.send(push(to, 2)).await.unwrap();
+        let Some(Incoming::Pushes { mut pushes, .. }) = net_rx.recv().await else {
+            panic!("not a push stream")
+        };
+        let (_, data) = tokio::time::timeout(Duration::from_secs(20), pushes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(data, vec![2]);
+        drop(tx);
+        a.close().await;
+        b.close().await;
+    }
 }
