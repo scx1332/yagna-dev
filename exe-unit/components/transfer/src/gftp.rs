@@ -3,26 +3,103 @@ use crate::{abortable_sink, abortable_stream};
 use crate::{TransferContext, TransferData, TransferProvider, TransferSink, TransferStream};
 use bytes::Bytes;
 use futures::channel::mpsc;
-use futures::future::{ready, try_select, Either};
+use futures::future::{ready, try_select, Either, LocalBoxFuture};
+use futures::stream::LocalBoxStream;
 use futures::{FutureExt, SinkExt, StreamExt, TryFutureExt, TryStreamExt};
 use gftp::DEFAULT_CHUNK_SIZE;
 use sha3::{Digest, Sha3_256};
+use std::rc::Rc;
+use std::time::Instant;
 use tokio::task::spawn_local;
 use url::Url;
+use ya_client_model::NodeId;
 use ya_core_model::gftp as model;
 use ya_core_model::gftp::Error as GftpError;
 use ya_core_model::gftp::GftpChunk;
 use ya_core_model::net::RemoteEndpoint;
 use ya_service_bus::RpcEndpoint;
 
+/// A download over the ExeUnit's data channel, accepted by the requestor.
+pub struct DataGet {
+    /// Size of the whole file.
+    pub size: u64,
+    /// The bytes from the requested offset on; ends without an error only
+    /// if all of them arrived and matched.
+    pub chunks: LocalBoxStream<'static, Result<Bytes, DataPathError>>,
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum DataPathError {
+    /// Before the requestor accepted: the transfer goes over GSB instead.
+    #[error("data channel unavailable: {0}")]
+    Unavailable(String),
+    /// The content is not what the gftp URL names.
+    #[error("{0}")]
+    Integrity(String),
+    #[error("data channel: {0}")]
+    Transfer(String),
+}
+
+/// The ExeUnit's direct connection to the requestor (`exe-unit/src/data_channel.rs`).
+/// A trait, so this crate does not depend on golem-p2p and tests can mock it.
+pub trait GftpDataPath {
+    /// Opens a download of the gftp file `name` published by `node`, from
+    /// `offset`. Resolves when the requestor accepted it;
+    /// `Err(Unavailable)` means: use GSB.
+    fn get(
+        &self,
+        node: NodeId,
+        name: String,
+        offset: u64,
+    ) -> LocalBoxFuture<'static, Result<DataGet, DataPathError>>;
+}
+
 pub struct GftpTransferProvider {
     concurrency: usize,
+    data: Option<Rc<dyn GftpDataPath>>,
 }
 
 impl Default for GftpTransferProvider {
     fn default() -> Self {
-        GftpTransferProvider { concurrency: 8 }
+        GftpTransferProvider {
+            concurrency: 8,
+            data: None,
+        }
     }
+}
+
+impl GftpTransferProvider {
+    /// Downloads try `data` first and fall back to GSB.
+    pub fn with_data_path(data: Rc<dyn GftpDataPath>) -> Self {
+        GftpTransferProvider {
+            data: Some(data),
+            ..Default::default()
+        }
+    }
+}
+
+/// Forwards a download accepted on the data channel. Errors after the
+/// requestor accepted are transfer errors: there is no fallback once bytes
+/// may have reached the destination.
+async fn receive_data(
+    url: &Url,
+    get: DataGet,
+    mut tx: mpsc::Sender<Result<TransferData, Error>>,
+) -> Result<(), Error> {
+    let started = Instant::now();
+    let mut bytes = 0u64;
+    let mut chunks = get.chunks;
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|e| Error::Other(format!("{url}: {e}")))?;
+        bytes += chunk.len() as u64;
+        tx.send(Ok(TransferData::from(chunk))).await?;
+    }
+    let secs = started.elapsed().as_secs_f64();
+    log::info!(
+        "Received {bytes} B of {url} over the data channel in {secs:.2} s ({:.1} MB/s)",
+        bytes as f64 / secs.max(1e-3) / 1e6
+    );
+    Ok(())
 }
 
 impl TransferProvider<TransferData, Error> for GftpTransferProvider {
@@ -35,6 +112,7 @@ impl TransferProvider<TransferData, Error> for GftpTransferProvider {
         let concurrency = self.concurrency;
         let chunk_size = DEFAULT_CHUNK_SIZE;
         let state = ctx.state.clone();
+        let data = self.data.clone();
 
         let (stream, tx, abort_reg) = TransferStream::<TransferData, Error>::create(1);
         let txc = tx.clone();
@@ -43,6 +121,16 @@ impl TransferProvider<TransferData, Error> for GftpTransferProvider {
             let fut = async move {
                 let (node_id, hash) = gftp::extract_url(&url)
                     .map_err(|_| Error::InvalidUrlError("Invalid gftp URL".to_owned()))?;
+
+                if let Some(data) = data {
+                    match data.get(node_id, hash.clone(), 0).await {
+                        Ok(get) => {
+                            state.set_size(Some(get.size));
+                            return receive_data(&url, get, tx).await;
+                        }
+                        Err(e) => log::info!("{url}: {e}; using GSB"),
+                    }
+                }
 
                 let remote = node_id.service_transfer(&model::file_bus_id(&hash));
                 let meta = remote.send(model::GetMetadata {}).await??;

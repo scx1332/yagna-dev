@@ -16,8 +16,8 @@ use crate::hash::verify_file_hash;
 use crate::location::TransferHash;
 pub use crate::progress::ProgressConfig;
 use crate::{
-    transfer_with, ContainerTransferProvider, GftpTransferProvider, HttpTransferProvider, Retry,
-    TransferContext, TransferData, TransferProvider, TransferUrl,
+    transfer_with, ContainerTransferProvider, GftpDataPath, GftpTransferProvider,
+    HttpTransferProvider, Retry, TransferContext, TransferData, TransferProvider, TransferUrl,
 };
 
 use ya_client_model::activity::exe_script_command::ProgressArgs;
@@ -169,6 +169,9 @@ pub struct TransferServiceContext {
 
     pub deploy_retry: Option<Retry>,
     pub transfer_retry: Option<Retry>,
+
+    /// gftp downloads try this first (the ExeUnit's data channel).
+    pub gftp_data_path: Option<Rc<dyn GftpDataPath>>,
 }
 
 /// Handles resources transfers.
@@ -186,8 +189,16 @@ pub struct TransferService {
 
 impl TransferService {
     pub fn new(ctx: TransferServiceContext) -> TransferService {
+        let mut providers = Self::default_providers();
+        if let Some(data) = ctx.gftp_data_path {
+            let gftp: Rc<dyn TransferProvider<TransferData, TransferError>> =
+                Rc::new(GftpTransferProvider::with_data_path(data));
+            for scheme in gftp.schemes() {
+                providers.insert(scheme, gftp.clone());
+            }
+        }
         TransferService {
-            providers: Self::default_providers(),
+            providers,
             cache: Cache::new(ctx.cache_dir),
             work_dir: ctx.work_dir,
             task_package: ctx.task_package,

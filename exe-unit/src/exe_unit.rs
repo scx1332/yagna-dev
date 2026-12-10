@@ -539,6 +539,7 @@ impl From<&ExeUnitContext> for TransferServiceContext {
             cache_dir: val.cache_dir.clone(),
             work_dir: val.work_dir.clone(),
             transfer_retry: None,
+            gftp_data_path: None,
         }
     }
 }

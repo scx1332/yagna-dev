@@ -26,6 +26,7 @@ use golem_p2p::discovery::MAX_NEIGHBOURS;
 use golem_p2p::{Discovery, DiscoveryError, Endpoint};
 use ya_core_model::NodeId;
 
+use super::data::DataChannel;
 use super::service::{from_p2p, is_public, to_p2p};
 use super::transport;
 
@@ -172,12 +173,26 @@ impl Neighbourhood {
 }
 
 /// Default identities of the peers we are connected to, one per peer.
-pub(super) fn connected_peers(ep: &Endpoint) -> Vec<NodeId> {
+/// Data channel endpoints (ExeUnits) are not peers of the network.
+pub(super) fn connected_peers(ep: &Endpoint, data: &DataChannel) -> Vec<NodeId> {
+    peers_of(
+        ep.connections()
+            .into_iter()
+            .map(|c| (c.remote_endpoint_id(), c.peer().default_id())),
+        |e| data.admissions().is_data_peer(e),
+    )
+}
+
+/// One default identity per remote endpoint, without data endpoints.
+fn peers_of<E: Eq + std::hash::Hash>(
+    connections: impl IntoIterator<Item = (E, golem_p2p::NodeId)>,
+    is_data_peer: impl Fn(&E) -> bool,
+) -> Vec<NodeId> {
     let mut seen = HashSet::new();
-    ep.connections()
+    connections
         .into_iter()
-        .filter(|c| seen.insert(c.remote_endpoint_id()))
-        .map(|c| from_p2p(c.peer().default_id()))
+        .filter(|(e, _)| !is_data_peer(e))
+        .filter_map(|(e, id)| seen.insert(e).then(|| from_p2p(id)))
         .collect()
 }
 
@@ -205,6 +220,7 @@ fn targets(mut peers: Vec<NodeId>, neighbours: Vec<NodeId>, limit: usize) -> Vec
 pub(super) async fn broadcast(
     ep: Endpoint,
     neighbourhood: Arc<Neighbourhood>,
+    data: Arc<DataChannel>,
     from: NodeId,
     frame: Vec<u8>,
     sizes: (usize, usize),
@@ -215,7 +231,7 @@ pub(super) async fn broadcast(
     } else {
         sizes.0
     };
-    let peers = connected_peers(&ep);
+    let peers = connected_peers(&ep, &data);
     let neighbours = if peers.len() < limit {
         // Without neighbours (no directory answer), connected peers only.
         neighbourhood.get(limit).await.unwrap_or_default()
@@ -267,6 +283,17 @@ mod tests {
 
         // Nobody connected.
         assert_eq!(targets(vec![], neighbours.clone(), 3), neighbours[..3]);
+    }
+
+    #[test]
+    fn data_endpoints_are_not_peers() {
+        let p2p = |b: u8| golem_p2p::NodeId::from_bytes([b; 20]);
+        // Endpoints 1 and 2 are peers (2 twice: two connections); 3 is an
+        // admitted data endpoint.
+        let conns = vec![(1, p2p(1)), (2, p2p(2)), (2, p2p(2)), (3, p2p(3))];
+        let peers = peers_of(conns.clone(), |e| *e == 3);
+        assert_eq!(peers, vec![from_p2p(p2p(1)), from_p2p(p2p(2))]);
+        assert_eq!(peers_of(conns, |_| false).len(), 3);
     }
 
     #[test]

@@ -11505,6 +11505,7 @@ dependencies = [
  "uuid 0.8.2",
  "ya-client-model",
  "ya-core-model",
+ "ya-data-channel",
  "ya-gsb-http-proxy",
  "ya-net",
  "ya-persistence",
@@ -11638,6 +11639,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ya-data-channel"
+version = "0.1.0"
+dependencies = [
+ "bytes 1.11.1",
+ "env_logger 0.7.1",
+ "ethsign",
+ "futures 0.3.31",
+ "golem-p2p",
+ "hex",
+ "log",
+ "postcard",
+ "rand 0.8.5",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sha3 0.12.0",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "ya-diesel-utils"
 version = "0.1.0"
 dependencies = [
@@ -11766,6 +11789,7 @@ dependencies = [
  "ya-compile-time-utils",
  "ya-core-model",
  "ya-counters",
+ "ya-data-channel",
  "ya-framework-basic",
  "ya-gsb-http-proxy",
  "ya-manifest-utils",
@@ -12237,7 +12261,9 @@ dependencies = [
  "env_logger 0.7.1",
  "ethsign",
  "futures 0.3.31",
+ "gftp",
  "golem-p2p",
+ "hex",
  "humantime 2.3.0",
  "lazy_static",
  "log",
@@ -12258,6 +12284,7 @@ dependencies = [
  "url",
  "ya-client-model",
  "ya-core-model",
+ "ya-data-channel",
  "ya-packet-trace 0.1.0 (git+https://github.com/golemfactory/ya-packet-trace)",
  "ya-relay-client",
  "ya-sb-proto",

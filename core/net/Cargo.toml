@@ -13,6 +13,8 @@ central-net = []
 p2p-net = [
     "dep:golem-p2p",
     "dep:rustls-pki-types",
+    "dep:ya-data-channel",
+    "ya-core-model/gftp",
     "tokio/macros",
     "tokio/rt-multi-thread",
     "tokio/sync",
@@ -31,6 +33,7 @@ ya-relay-client = { workspace = true }
 golem-p2p = { git = "https://github.com/golemfactory/golem-p2p", rev = "814c0a1ec8d5985a63c17df6521461660a65529c", optional = true }
 # PEM parsing of YA_NET_RELAY_CA (already in the tree through rustls)
 rustls-pki-types = { version = "1", features = ["std"], optional = true }
+ya-data-channel = { workspace = true, optional = true }
 
 ya-sb-proto = { workspace = true }
 ya-sb-util = { workspace = true }
@@ -65,8 +68,11 @@ rand = { version = "0.7" }
 regex = { workspace = true }
 
 [dev-dependencies]
+ya-core-model = { workspace = true, features = ["activity", "gftp", "identity", "net"] }
 ya-sb-proto = { workspace = true }
 ya-sb-router = { workspace = true }
+gftp = { workspace = true }
+hex = { workspace = true }
 
 env_logger = "0.7"
 serde = { version = "1.0", features = ["derive"] }

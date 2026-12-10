@@ -32,6 +32,7 @@ use ya_service_bus::{
     serialization, typed, untyped as local_bus, Error, ResponseChunk, RpcEndpoint, RpcMessage,
 };
 
+use super::data::{self, DataChannel};
 use super::neighbours::{self, Neighbourhood};
 use super::signer::{self, GsbSigner};
 use super::transport::{self, Incoming, Reply};
@@ -94,6 +95,7 @@ struct Inner {
     /// All identities of this node, also locked ones: calls to them stay local.
     ids: RefCell<HashSet<NodeId>>,
     bcast: BCastService,
+    data: Arc<DataChannel>,
     closed: Cell<bool>,
 }
 
@@ -120,6 +122,10 @@ impl P2pNet {
 
     pub(super) fn bcast(&self) -> &BCastService {
         &self.inner.bcast
+    }
+
+    pub(super) fn data(&self) -> Arc<DataChannel> {
+        self.inner.data.clone()
     }
 
     fn is_local(&self, id: &NodeId) -> bool {
@@ -359,6 +365,7 @@ pub(super) async fn start_network(config: Arc<Config>, rt: Handle) -> anyhow::Re
         default_id,
         config.broadcast_size.max(config.pub_broadcast_size) as usize,
     ));
+    let data = data::start(&config, &rt, &ep);
     let net = P2pNet {
         inner: Rc::new(Inner {
             rt,
@@ -369,6 +376,7 @@ pub(super) async fn start_network(config: Arc<Config>, rt: Handle) -> anyhow::Re
             default_id,
             ids: RefCell::new(ids.all),
             bcast: BCastService::default(),
+            data,
             closed: Cell::new(false),
         }),
     };
@@ -381,9 +389,11 @@ pub(super) async fn start_network(config: Arc<Config>, rt: Handle) -> anyhow::Re
 
     let (incoming_tx, incoming_rx) = mpsc::channel(256);
     tokio::task::spawn_local(dispatch_incoming(net.clone(), incoming_rx));
-    net.inner
-        .rt
-        .spawn(transport::accept_loop(net.endpoint(), incoming_tx));
+    net.inner.rt.spawn(transport::accept_loop(
+        net.endpoint(),
+        incoming_tx,
+        net.data(),
+    ));
 
     Ok(net)
 }
@@ -688,6 +698,7 @@ fn send_broadcast(net: &P2pNet, caller: &str, msg: &[u8]) -> Result<(), Error> {
     net.inner.rt.spawn(neighbours::broadcast(
         net.endpoint(),
         net.neighbourhood(),
+        net.data(),
         from,
         frame,
         sizes,

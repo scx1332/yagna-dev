@@ -2,6 +2,7 @@
 //! frames. Everything here runs in tasks on the p2p runtime and talks to the
 //! net thread only through channels (see the module docs of `p2p`).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -14,6 +15,7 @@ use ya_sb_proto::codec::GsbMessage;
 use ya_sb_proto::CallReplyCode;
 use ya_service_bus::{Error, ResponseChunk};
 
+use super::data::{self, DataChannel, Route};
 use super::service::{from_p2p, to_p2p};
 use crate::hybrid::codec;
 
@@ -178,12 +180,25 @@ fn reply_item(reply: ya_sb_proto::CallReply) -> (Reply, bool) {
 /// `codec::decode_message` takes it). `None` if the stream ended cleanly
 /// before a frame started.
 async fn read_frame(recv: &mut RecvStream) -> Result<Option<Vec<u8>>, String> {
+    match read_prefix(recv).await? {
+        Some(header) => read_frame_after(header, recv).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The first 4 bytes of a frame or stream. `None` if the stream ended
+/// cleanly before them.
+async fn read_prefix(recv: &mut RecvStream) -> Result<Option<[u8; 4]>, String> {
     let mut header = [0u8; 4];
     match recv.read_exact(&mut header).await {
-        Ok(()) => (),
-        Err(ReadExactError::FinishedEarly(0)) => return Ok(None),
-        Err(e) => return Err(e.to_string()),
+        Ok(()) => Ok(Some(header)),
+        Err(ReadExactError::FinishedEarly(0)) => Ok(None),
+        Err(e) => Err(e.to_string()),
     }
+}
+
+/// The rest of a GSB frame whose length prefix was read.
+async fn read_frame_after(header: [u8; 4], recv: &mut RecvStream) -> Result<Vec<u8>, String> {
     let len = u32::from_be_bytes(header) as usize;
     if len > MAX_MESSAGE_SIZE {
         return Err(format!(
@@ -201,26 +216,71 @@ async fn read_frame(recv: &mut RecvStream) -> Result<Option<Vec<u8>>, String> {
             Err(e) => return Err(e.to_string()),
         }
     }
-    Ok(Some(frame))
+    Ok(frame)
 }
 
 /// Accepts incoming streams until the endpoint is closed, one task each.
-pub(super) async fn accept_loop(ep: Endpoint, to_net: mpsc::Sender<Incoming>) {
+pub(super) async fn accept_loop(
+    ep: Endpoint,
+    to_net: mpsc::Sender<Incoming>,
+    data: Arc<DataChannel>,
+) {
     while let Some(incoming) = ep.accept().await {
-        tokio::spawn(serve_stream(incoming, to_net.clone()));
+        tokio::spawn(serve_stream(
+            incoming,
+            to_net.clone(),
+            data.clone(),
+            ep.clone(),
+        ));
     }
     log::debug!("p2p endpoint closed, accept loop stopped");
 }
 
-async fn serve_stream(incoming: IncomingStream, to_net: mpsc::Sender<Incoming>) {
+async fn serve_stream(
+    incoming: IncomingStream,
+    to_net: mpsc::Sender<Incoming>,
+    data: Arc<DataChannel>,
+    ep: Endpoint,
+) {
     // Verified by golem-p2p against the peer's signed record and the
     // authenticated connection; the caller field of the message is not used.
     let caller = from_p2p(incoming.from());
     let to = from_p2p(incoming.to());
+    let conn = data
+        .enabled()
+        .then(|| (incoming.connection().clone(), incoming.peer().clone()));
     // Raw streams: dropping an untaken `IncomingStream` would reset it.
     let (mut send, mut recv) = incoming.into_streams();
 
-    let message = match read_frame(&mut recv).await {
+    // The first 4 bytes tell a data stream from a GSB frame.
+    let frame = match read_prefix(&mut recv).await {
+        Ok(Some(prefix)) => {
+            let is_data_peer = || {
+                conn.as_ref().is_some_and(|(conn, _)| {
+                    data.admissions().is_data_peer(&conn.remote_endpoint_id())
+                })
+            };
+            match data::route(data.enabled(), &prefix, is_data_peer) {
+                Route::Gsb => read_frame_after(prefix, &mut recv).await.map(Some),
+                Route::Data => {
+                    if let Some((conn, peer)) = conn {
+                        data::serve(data, ep, conn, peer, send, recv).await;
+                    }
+                    return;
+                }
+                Route::Reset(code) => {
+                    log::debug!("Net: GSB stream from data endpoint {caller} refused");
+                    let _ = send.reset(code);
+                    let _ = recv.stop(code);
+                    return;
+                }
+            }
+        }
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    };
+
+    let message = match frame {
         Ok(Some(frame)) => match codec::decode_message(&frame) {
             Ok(Some(message)) => message,
             Ok(None) | Err(_) => {

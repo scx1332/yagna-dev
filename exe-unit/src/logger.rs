@@ -5,8 +5,10 @@ use std::time::SystemTime;
 const ENV_VAR_LOG_DIR: &str = "EXE_UNIT_LOG_DIR";
 const ENV_VAR_FILE_LOG_LEVEL: &str = "EXE_UNIT_FILE_LOG_LEVEL";
 
-const DEFAULT_LOG_LEVEL: &str = "info";
-const DEFAULT_FILE_LOG_LEVEL: &str = "debug,tokio_util=off,h2=info";
+// The data channel runs iroh here: its tracing spans (per packet) reach the
+// log at their level, as `iroh` or `tracing::span`; yagna filters them too.
+const DEFAULT_LOG_LEVEL: &str = "info,iroh=warn,tracing::span=warn";
+const DEFAULT_FILE_LOG_LEVEL: &str = "debug,tokio_util=off,h2=info,iroh=warn,tracing::span=warn";
 const DEFAULT_LOG_DIR: &str = "logs";
 const DEFAULT_LOG_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.3f%z";
 

@@ -1,0 +1,585 @@
+//! The requestor's end of the data channel (`ya_data_channel`), and the
+//! configuration a provider gives its ExeUnits.
+//!
+//! * `AdmitDataPeer` (from the activity service, after it checked a
+//!   voucher) puts an ExeUnit endpoint into the admission table.
+//! * The transport hands streams that start with the data preamble to
+//!   [`serve`]; GSB streams from admitted endpoints are reset (they must
+//!   not get `/public` GSB access with their throwaway identity).
+//! * File reads go to gftp over the local bus, on the net thread, through a
+//!   bounded channel.
+//! * Admitted endpoints get no broadcasts and are not counted as peers.
+//!
+//! With `YA_DATA_CHANNEL=off` nothing here runs: the config answer says
+//! disabled, admissions are refused, and every stream is GSB.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use futures::future::BoxFuture;
+use futures::FutureExt;
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, oneshot};
+
+use golem_p2p::iroh::endpoint::VarInt;
+use golem_p2p::iroh::EndpointId;
+use golem_p2p::wire::codes;
+use golem_p2p::{Connection, Endpoint, Event, RecvStream, SendStream, VerifiedRecord};
+use ya_core_model::gftp as model;
+use ya_core_model::net::local::{
+    AdmitDataPeer, AdmittedDataPeer, DataChannelConfig, GetDataChannelConfig,
+};
+use ya_core_model::net::{self, GenericNetError};
+use ya_core_model::NodeId;
+use ya_data_channel::admission::{Admission, Admissions, STREAMS_PER_ENDPOINT};
+use ya_data_channel::nat;
+use ya_data_channel::proto::PREAMBLE;
+use ya_data_channel::server::{serve_admitted, BackendError, FileBackend, Limits, Server};
+use ya_service_bus::typed;
+
+use super::service::{from_p2p, to_p2p};
+use crate::config::{Config, DataChannelMode, RelayUrlItem};
+
+/// How often admissions are checked for expiry.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+/// The answer to an offer waits at most this long for the NAT to be opened.
+const OPEN_NAT_WAIT: Duration = Duration::from_millis(500);
+/// File reads waiting for the net thread.
+const BRIDGE_QUEUE: usize = 64;
+
+/// Shared by the net thread and the p2p runtime.
+pub(super) struct DataChannel {
+    mode: DataChannelMode,
+    admissions: Arc<Admissions>,
+    server: Server,
+}
+
+impl DataChannel {
+    pub(super) fn enabled(&self) -> bool {
+        self.mode != DataChannelMode::Off
+    }
+
+    pub(super) fn admissions(&self) -> &Admissions {
+        &self.admissions
+    }
+}
+
+/// What the transport does with an incoming stream, from its first 4 bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    Gsb,
+    Data,
+    Reset(VarInt),
+}
+
+/// The stream gate. With the data channel off every stream is GSB, as
+/// before (a data preamble then fails as an oversized GSB frame). With it
+/// on, data streams go to the data channel, which checks the admission,
+/// and GSB streams from admitted endpoints are reset.
+pub(super) fn route(enabled: bool, prefix: &[u8; 4], is_data_peer: impl FnOnce() -> bool) -> Route {
+    if !enabled {
+        Route::Gsb
+    } else if prefix == &PREAMBLE {
+        Route::Data
+    } else if is_data_peer() {
+        Route::Reset(codes::PROTOCOL)
+    } else {
+        Route::Gsb
+    }
+}
+
+/// Serves a data stream after its preamble (p2p runtime).
+pub(super) async fn serve(
+    data: Arc<DataChannel>,
+    ep: Endpoint,
+    conn: Connection,
+    peer: VerifiedRecord,
+    send: SendStream,
+    recv: RecvStream,
+) {
+    let local_ids = ep.identities();
+    serve_admitted(
+        &data.server,
+        &data.admissions,
+        &conn,
+        &peer,
+        send,
+        recv,
+        &local_ids,
+    )
+    .await;
+}
+
+/// Creates the data channel state and, when it is on, binds
+/// `AdmitDataPeer` and starts the gftp bridge, the sweeper and the peer
+/// watcher. Called on the net thread.
+pub(super) fn start(config: &Arc<Config>, rt: &Handle, ep: &Endpoint) -> Arc<DataChannel> {
+    let mode = config.data_channel;
+    let (bridge_tx, bridge_rx) = mpsc::channel(BRIDGE_QUEUE);
+    let data = Arc::new(DataChannel {
+        mode,
+        admissions: Arc::new(Admissions::default()),
+        server: Server::new(Arc::new(GftpBridge(bridge_tx)), Limits::default()),
+    });
+    bind_config(config.clone());
+    if data.enabled() {
+        log::info!("Data channel enabled ({mode:?})");
+        bind_admit(rt.clone(), ep.clone(), data.clone());
+        tokio::task::spawn_local(serve_bridge(bridge_rx));
+        rt.spawn(sweep(ep.clone(), data.clone()));
+        rt.spawn(watch_peers(ep.clone(), data.clone()));
+    }
+    data
+}
+
+fn relay_items(items: &[RelayUrlItem]) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| match item {
+            RelayUrlItem::Url(url) => url.to_string(),
+            RelayUrlItem::QuicPort(Some(port)) => format!("quic={port}"),
+            RelayUrlItem::QuicPort(None) => "quic=off".to_string(),
+        })
+        .collect()
+}
+
+pub(super) fn config_answer(config: &Config) -> Result<DataChannelConfig, GenericNetError> {
+    let disabled = DataChannelConfig {
+        enabled: false,
+        relay_urls: Vec::new(),
+        relay_ca_pem: None,
+        transport: "auto".into(),
+        versions: Vec::new(),
+    };
+    let transport = match config.data_channel {
+        DataChannelMode::Off => return Ok(disabled),
+        DataChannelMode::On => "auto",
+        DataChannelMode::RelayOnly => "relay-only",
+    };
+    // The ExeUnit may not share our filesystem: the CA goes as text.
+    let relay_ca_pem =
+        match &config.relay_ca {
+            Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
+                GenericNetError(format!("reading relay CA {}: {e}", path.display()))
+            })?),
+            None => None,
+        };
+    Ok(DataChannelConfig {
+        enabled: true,
+        relay_urls: relay_items(&config.relay_urls),
+        relay_ca_pem,
+        transport: transport.into(),
+        versions: ya_data_channel::VERSIONS.to_vec(),
+    })
+}
+
+/// Provider side: what ExeUnits ask before they start their endpoint.
+fn bind_config(config: Arc<Config>) {
+    let _ = typed::bind(net::local::BUS_ID, move |_: GetDataChannelConfig| {
+        futures::future::ready(config_answer(&config))
+    });
+}
+
+fn unix(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+/// Checks `record` against what the voucher said and admits it. Returns the
+/// admission, the endpoints it evicted and the admitted endpoint's record.
+pub(super) fn admit(
+    admissions: &Admissions,
+    msg: &AdmitDataPeer,
+    now: SystemTime,
+) -> Result<(Arc<Admission>, Vec<EndpointId>, VerifiedRecord), String> {
+    let record = VerifiedRecord::verify_at(&msg.record, now).map_err(|e| e.to_string())?;
+    if record.identities() != [to_p2p(msg.subject)] {
+        return Err(format!(
+            "record lists {:?}, not only {}",
+            record.identities(),
+            msg.subject
+        ));
+    }
+    if record.endpoint_id().as_bytes() != &msg.subject_endpoint
+        || record.instance_id() != msg.subject_instance
+    {
+        return Err("record is not of the vouched endpoint".into());
+    }
+    let (admission, evicted) = admissions
+        .admit(
+            Admission {
+                activity_id: msg.activity_id.clone(),
+                requestor: to_p2p(msg.requestor_id),
+                provider: to_p2p(msg.provider_id),
+                subject: to_p2p(msg.subject),
+                endpoint: record.endpoint_id(),
+                until: UNIX_EPOCH + Duration::from_secs(msg.until),
+            },
+            now,
+            Instant::now(),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok((admission, evicted, record))
+}
+
+/// Requestor side, called by the activity service after it checked an
+/// offer.
+fn bind_admit(rt: Handle, ep: Endpoint, data: Arc<DataChannel>) {
+    let _ = typed::bind(net::local::BUS_ID, move |msg: AdmitDataPeer| {
+        let result = admit(&data.admissions, &msg, SystemTime::now());
+        let (rt, ep) = (rt.clone(), ep.clone());
+        async move {
+            let (admission, evicted, peer) = result.map_err(|e| {
+                log::info!(
+                    "Data channel: endpoint of {} (activity {}) not admitted: {e}",
+                    msg.subject,
+                    msg.activity_id
+                );
+                GenericNetError(e)
+            })?;
+            log::info!(
+                "Data channel: admitted endpoint {} of {} for activity {} until {}",
+                admission.endpoint.fmt_short(),
+                msg.subject,
+                msg.activity_id,
+                unix(admission.until),
+            );
+            let local = ep.local_record();
+            // Behind a NAT, open it toward the ExeUnit before it dials (see
+            // `ya_data_channel::nat`), i.e. before this answer goes out. A
+            // relay-only ExeUnit lists no addresses: nothing is sent.
+            if nat::behind_nat(&local) {
+                let ep = ep.clone();
+                let opened = rt.spawn(async move { nat::open_nat(&ep, &peer).await });
+                let opened = tokio::time::timeout(OPEN_NAT_WAIT, opened).await;
+                log::info!(
+                    "Data channel: behind a NAT; opened it toward {} address(es) of endpoint {}",
+                    opened.ok().and_then(Result::ok).unwrap_or(0),
+                    admission.endpoint.fmt_short()
+                );
+            }
+            let record = local.to_bytes().to_vec();
+            if !evicted.is_empty() {
+                rt.spawn(async move { close_endpoints(&ep, &evicted) });
+            }
+            Ok(AdmittedDataPeer {
+                record,
+                max_streams: STREAMS_PER_ENDPOINT as u16,
+                until: unix(admission.until),
+            })
+        }
+    });
+}
+
+fn close_endpoints(ep: &Endpoint, eps: &[EndpointId]) {
+    for conn in ep.connections() {
+        if eps.contains(&conn.remote_endpoint_id()) {
+            conn.close();
+        }
+    }
+}
+
+/// Drops expired and idle admissions and closes their connections.
+async fn sweep(ep: Endpoint, data: Arc<DataChannel>) {
+    let mut interval = tokio::time::interval(SWEEP_INTERVAL);
+    loop {
+        interval.tick().await;
+        if data.admissions.is_empty() {
+            continue;
+        }
+        let now = Instant::now();
+        let connected = ep.connections().into_iter().map(|c| c.remote_endpoint_id());
+        data.admissions.mark_connected(connected, now);
+        let removed = data.admissions.sweep(now);
+        if !removed.is_empty() {
+            log::info!("Data channel: {} admissions expired", removed.len());
+            close_endpoints(&ep, &removed);
+        }
+    }
+}
+
+/// A data endpoint whose record comes to list other identities is no
+/// longer what was vouched for: golem-p2p would route our own calls to
+/// those identities over its connection.
+async fn watch_peers(ep: Endpoint, data: Arc<DataChannel>) {
+    use tokio::sync::broadcast::error::RecvError;
+    let mut events = ep.subscribe();
+    loop {
+        let record = match events.recv().await {
+            Ok(Event::Connected { peer, .. }) => peer,
+            Ok(Event::PeerUpdated { current, .. }) => current,
+            Ok(_) | Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => return,
+        };
+        let endpoint = record.endpoint_id();
+        let subject = match data.admissions.get(&endpoint, Instant::now()) {
+            Some(a) => a.admission.subject,
+            None => continue,
+        };
+        if record.identities() != [subject] {
+            log::warn!(
+                "Data channel: endpoint of {subject} now lists {:?}; admission dropped",
+                record.identities()
+            );
+            data.admissions.remove(&endpoint);
+            close_endpoints(&ep, &[endpoint]);
+        }
+    }
+}
+
+enum BridgeCall {
+    Metadata {
+        caller: NodeId,
+        name: String,
+        reply: oneshot::Sender<Result<u64, BackendError>>,
+    },
+    Read {
+        caller: NodeId,
+        name: String,
+        offset: u64,
+        len: u32,
+        reply: oneshot::Sender<Result<Bytes, BackendError>>,
+    },
+}
+
+/// gftp's files, read on the net thread (the GSB client is there).
+struct GftpBridge(mpsc::Sender<BridgeCall>);
+
+fn bridge_closed() -> BackendError {
+    BackendError::Internal("net service stopped".into())
+}
+
+impl FileBackend for GftpBridge {
+    fn metadata(
+        &self,
+        caller: golem_p2p::NodeId,
+        name: &str,
+    ) -> BoxFuture<'static, Result<u64, BackendError>> {
+        let tx = self.0.clone();
+        let (reply, rx) = oneshot::channel();
+        let call = BridgeCall::Metadata {
+            caller: from_p2p(caller),
+            name: name.to_string(),
+            reply,
+        };
+        async move {
+            tx.send(call).await.map_err(|_| bridge_closed())?;
+            rx.await.map_err(|_| bridge_closed())?
+        }
+        .boxed()
+    }
+
+    fn read(
+        &self,
+        caller: golem_p2p::NodeId,
+        name: &str,
+        offset: u64,
+        len: u32,
+    ) -> BoxFuture<'static, Result<Bytes, BackendError>> {
+        let tx = self.0.clone();
+        let (reply, rx) = oneshot::channel();
+        let call = BridgeCall::Read {
+            caller: from_p2p(caller),
+            name: name.to_string(),
+            offset,
+            len,
+            reply,
+        };
+        async move {
+            tx.send(call).await.map_err(|_| bridge_closed())?;
+            rx.await.map_err(|_| bridge_closed())?
+        }
+        .boxed()
+    }
+}
+
+fn bus_error(e: ya_service_bus::Error) -> BackendError {
+    use ya_service_bus::Error;
+    match e {
+        // No gftp handler for the name: not published, or no longer.
+        Error::NoEndpoint(_) | Error::GsbBadRequest(_) => BackendError::NotFound,
+        e => BackendError::Internal(e.to_string()),
+    }
+}
+
+fn gftp_error(e: model::Error) -> BackendError {
+    match e {
+        model::Error::ReadError(msg) => BackendError::Io(msg),
+        e => BackendError::Internal(e.to_string()),
+    }
+}
+
+/// Runs the bridge's calls on the net thread, each in a task of its own;
+/// the stream tasks bound how many there are.
+async fn serve_bridge(mut rx: mpsc::Receiver<BridgeCall>) {
+    while let Some(call) = rx.recv().await {
+        tokio::task::spawn_local(async move {
+            match call {
+                BridgeCall::Metadata {
+                    caller,
+                    name,
+                    reply,
+                } => {
+                    let result = typed::service(model::file_bus_id(&name))
+                        .call_as(caller, model::GetMetadata {})
+                        .await;
+                    let result = match result {
+                        Ok(Ok(meta)) => Ok(meta.file_size),
+                        Ok(Err(e)) => Err(gftp_error(e)),
+                        Err(e) => Err(bus_error(e)),
+                    };
+                    let _ = reply.send(result);
+                }
+                BridgeCall::Read {
+                    caller,
+                    name,
+                    offset,
+                    len,
+                    mut reply,
+                } => {
+                    let call = typed::service(model::file_bus_id(&name)).call_as(
+                        caller,
+                        model::GetChunk {
+                            offset,
+                            size: len as u64,
+                        },
+                    );
+                    // The stream gave up (reset, timeout): drop the call.
+                    let result = tokio::select! {
+                        _ = reply.closed() => return,
+                        result = call => result,
+                    };
+                    let result = match result {
+                        Ok(Ok(chunk)) => Ok(Bytes::from(chunk.content)),
+                        Ok(Err(e)) => Err(gftp_error(e)),
+                        Err(e) => Err(bus_error(e)),
+                    };
+                    let _ = reply.send(result);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use golem_p2p::{Identities, InMemorySigner, TransportMode};
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    #[test]
+    fn stream_gate() {
+        let gsb = [0, 0, 1, 0];
+        let peer = || false;
+        let data_peer = || true;
+        // Off: everything is GSB, as before.
+        assert_eq!(route(false, &PREAMBLE, data_peer), Route::Gsb);
+        assert_eq!(route(false, &gsb, data_peer), Route::Gsb);
+        // On: GSB from others still works.
+        assert_eq!(route(true, &gsb, peer), Route::Gsb);
+        // A data stream goes to the data channel, which checks the
+        // admission (not admitted: reset NOT_ADMITTED, see loopback tests).
+        assert_eq!(route(true, &PREAMBLE, peer), Route::Data);
+        assert_eq!(route(true, &PREAMBLE, data_peer), Route::Data);
+        // GSB from an admitted data endpoint is reset.
+        assert_eq!(route(true, &gsb, data_peer), Route::Reset(codes::PROTOCOL));
+    }
+
+    #[test]
+    fn config_is_disabled_by_default() {
+        let config = Config::from_env().unwrap();
+        let answer = config_answer(&config).unwrap();
+        assert!(!answer.enabled);
+        assert!(answer.relay_urls.is_empty());
+    }
+
+    #[test]
+    fn config_relays_as_given() {
+        use structopt::StructOpt;
+        let config = Config::from_iter_safe([
+            "",
+            "--relay-urls",
+            "https://a.example:56002,quic=56003,https://b.example,quic=off",
+            "--data-channel",
+            "relay-only",
+        ])
+        .unwrap();
+        let answer = config_answer(&config).unwrap();
+        assert!(answer.enabled);
+        assert_eq!(answer.transport, "relay-only");
+        assert_eq!(answer.versions, vec![1]);
+        let relays = ya_data_channel::client::relay_configs(&answer.relay_urls).unwrap();
+        assert_eq!(relays.len(), 2);
+        assert_eq!(relays[0].quic.as_ref().unwrap().port, 56003);
+        assert!(relays[1].quic.is_none());
+    }
+
+    async fn record_of(ids: Identities, signer: InMemorySigner) -> (Endpoint, Vec<u8>) {
+        let ep = Endpoint::builder(signer, ids)
+            .transport_mode(TransportMode::DirectOnly)
+            .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .bind()
+            .await
+            .unwrap();
+        let record = ep.local_record().to_bytes().to_vec();
+        (ep, record)
+    }
+
+    #[tokio::test]
+    async fn admission_checks_the_record() {
+        let signer = InMemorySigner::new();
+        let (e, other) = (signer.generate(), signer.generate());
+        let (ep, record) = record_of(Identities::new(e), signer.clone()).await;
+        let local = ep.local_record();
+        let msg = AdmitDataPeer {
+            activity_id: "a".into(),
+            requestor_id: NodeId::from([1u8; 20]),
+            provider_id: NodeId::from([2u8; 20]),
+            subject: from_p2p(e),
+            subject_endpoint: *local.endpoint_id().as_bytes(),
+            subject_instance: local.instance_id(),
+            record: record.clone(),
+            until: unix(SystemTime::now()) + 600,
+        };
+        let admissions = Admissions::default();
+        admit(&admissions, &msg, SystemTime::now()).unwrap();
+        assert!(admissions.is_data_peer(&local.endpoint_id()));
+
+        let refused = |m: AdmitDataPeer| {
+            let t = Admissions::default();
+            assert!(admit(&t, &m, SystemTime::now()).is_err());
+            assert!(t.is_empty());
+        };
+        refused(AdmitDataPeer {
+            subject: from_p2p(other),
+            ..msg.clone()
+        });
+        refused(AdmitDataPeer {
+            subject_endpoint: [0; 32],
+            ..msg.clone()
+        });
+        refused(AdmitDataPeer {
+            subject_instance: [0; 16],
+            ..msg.clone()
+        });
+        let mut bad = msg.clone();
+        bad.record[10] ^= 1;
+        refused(bad);
+        refused(AdmitDataPeer {
+            until: unix(SystemTime::now()) - 1,
+            ..msg.clone()
+        });
+
+        // A record with two identities is never admitted.
+        let (ep2, record2) = record_of(Identities::with_aliases(e, [other]), signer.clone()).await;
+        let local2 = ep2.local_record();
+        refused(AdmitDataPeer {
+            subject_endpoint: *local2.endpoint_id().as_bytes(),
+            subject_instance: local2.instance_id(),
+            record: record2,
+            ..msg
+        });
+        ep.close().await;
+        ep2.close().await;
+    }
+}

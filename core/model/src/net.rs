@@ -317,6 +317,68 @@ pub mod local {
         type Item = Vec<NodeId>;
         type Error = StatusError;
     }
+
+    /// What an ExeUnit needs to run its own data channel endpoint. Answered
+    /// only by the p2p backend; with any other backend the call fails and
+    /// the ExeUnit runs without a data channel.
+    #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+    pub struct GetDataChannelConfig {}
+
+    impl RpcMessage for GetDataChannelConfig {
+        const ID: &'static str = "GetDataChannelConfig";
+        type Item = DataChannelConfig;
+        type Error = GenericNetError;
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct DataChannelConfig {
+        pub enabled: bool,
+        /// As `YA_NET_RELAY_URLS`: URLs, each optionally followed by
+        /// `quic=PORT` or `quic=off`.
+        pub relay_urls: Vec<String>,
+        /// Extra relay root certificates (contents of `YA_NET_RELAY_CA`),
+        /// PEM. Not a path: the ExeUnit need not share a filesystem.
+        pub relay_ca_pem: Option<String>,
+        /// `auto` or `relay-only` (ExeUnit addresses are not shown to
+        /// requestors).
+        pub transport: String,
+        pub versions: Vec<u16>,
+    }
+
+    /// Requestor side, from the activity service after it checked an offer.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct AdmitDataPeer {
+        pub activity_id: String,
+        pub requestor_id: NodeId,
+        pub provider_id: NodeId,
+        /// From the voucher; net checks the record against them.
+        pub subject: NodeId,
+        pub subject_endpoint: [u8; 32],
+        pub subject_instance: [u8; 16],
+        #[serde(with = "serde_bytes")]
+        pub record: Vec<u8>,
+        /// Unix seconds.
+        pub until: u64,
+    }
+
+    impl RpcMessage for AdmitDataPeer {
+        const ID: &'static str = "AdmitDataPeer";
+        type Item = AdmittedDataPeer;
+        type Error = GenericNetError;
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct AdmittedDataPeer {
+        /// This node's own record.
+        #[serde(with = "serde_bytes")]
+        pub record: Vec<u8>,
+        pub max_streams: u16,
+        /// Unix seconds; may be earlier than asked.
+        pub until: u64,
+    }
 }
 
 /// For documentation check local::GsbPing

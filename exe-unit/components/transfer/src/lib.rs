@@ -30,7 +30,7 @@ pub use crate::archive::{archive, extract, ArchiveFormat};
 pub use crate::container::ContainerTransferProvider;
 use crate::error::Error;
 pub use crate::file::{DirTransferProvider, FileTransferProvider};
-pub use crate::gftp::GftpTransferProvider;
+pub use crate::gftp::{DataGet, DataPathError, GftpDataPath, GftpTransferProvider};
 use crate::hash::with_hash_stream;
 pub use crate::http::HttpTransferProvider;
 pub use crate::location::{TransferUrl, UrlExt};

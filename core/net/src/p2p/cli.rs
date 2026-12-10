@@ -241,13 +241,16 @@ async fn list_neighbours(net: P2pNet, size: usize) -> anyhow::Result<Vec<NodeId>
     }
 }
 
-/// `(default id, path)` of every connected peer, one entry per peer.
+/// `(default id, path)` of every connected peer, one entry per peer. Data
+/// channel endpoints (ExeUnits) are not peers of the network.
 async fn connected_peers(net: P2pNet) -> anyhow::Result<Vec<(NodeId, PathKind)>> {
     let ep = net.endpoint();
+    let data = net.data();
     net.run(async move {
         let mut seen = HashSet::new();
         ep.connections()
             .into_iter()
+            .filter(|c| !data.admissions().is_data_peer(&c.remote_endpoint_id()))
             .filter(|c| seen.insert(c.remote_endpoint_id()))
             .map(|c| (from_p2p(c.peer().default_id()), c.path()))
             .collect()

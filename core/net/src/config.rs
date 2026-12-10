@@ -89,6 +89,13 @@ pub struct Config {
     #[cfg(feature = "p2p-net")]
     #[structopt(long, env = "YA_NET_P2P_BIND_ADDR")]
     pub p2p_bind_addr: Option<std::net::SocketAddr>,
+    /// `p2p` net: direct data channel between ExeUnits and requestors for
+    /// gftp downloads (`off`, `on` or `relay-only`). Off by default: the
+    /// provider gives its ExeUnits no data channel configuration and the
+    /// requestor refuses their offers.
+    #[cfg(feature = "p2p-net")]
+    #[structopt(long, env = "YA_DATA_CHANNEL", default_value = "off")]
+    pub data_channel: DataChannelMode,
     #[structopt(env = "YA_NET_BIND_URL", default_value = "udp://0.0.0.0:11500")]
     pub bind_url: Url,
     #[structopt(env = "YA_NET_BROADCAST_SIZE", default_value = "5")]
@@ -110,6 +117,19 @@ pub const DEV_TESTNET_RELAY_URLS: &str = "https://relay.golemdev.arkiv-global.ne
 /// while the p2p net is in development.
 #[cfg(feature = "p2p-net")]
 pub const DEV_TESTNET_DIRECTORY_URLS: &str = "http://directory.golemdev.arkiv-global.net:8090/";
+
+/// `YA_DATA_CHANNEL`.
+#[cfg(feature = "p2p-net")]
+#[derive(EnumString, IntoStaticStr, Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[strum(serialize_all = "kebab-case")]
+pub enum DataChannelMode {
+    #[default]
+    Off,
+    On,
+    /// On, and ExeUnit endpoints use relays only, so requestors do not
+    /// learn the addresses of provider machines.
+    RelayOnly,
+}
 
 /// One comma-separated item of `YA_NET_RELAY_URLS`: a relay URL, or the
 /// QUIC address discovery port of the relay URL before it (`quic=PORT`;
@@ -197,6 +217,22 @@ mod relay_url_tests {
         );
         assert_eq!(config.directory_urls.len(), 1);
         assert_eq!(config.directory_urls[0].as_str(), "http://d.example/");
+    }
+
+    #[test]
+    fn data_channel_is_off_by_default() {
+        use super::DataChannelMode;
+        let config = Config::from_iter_safe([""]).unwrap();
+        assert_eq!(config.data_channel, DataChannelMode::Off);
+        for (arg, mode) in [
+            ("off", DataChannelMode::Off),
+            ("on", DataChannelMode::On),
+            ("relay-only", DataChannelMode::RelayOnly),
+        ] {
+            let config = Config::from_iter_safe(["", "--data-channel", arg]).unwrap();
+            assert_eq!(config.data_channel, mode);
+        }
+        assert!(Config::from_iter_safe(["", "--data-channel", "yes"]).is_err());
     }
 
     #[test]

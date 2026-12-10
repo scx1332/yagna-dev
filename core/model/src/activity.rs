@@ -272,6 +272,41 @@ impl RpcMessage for GetRunningCommand {
     type Error = RpcMessageError;
 }
 
+/// Offer of a data channel: the agreement's provider identity vouches for
+/// the golem-p2p endpoint of an ExeUnit. Sent by the provider yagna to the
+/// agreement's requestor identity (`/from/P/to/R/public/activity`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataChannelOffer {
+    /// `postcard(SignedVoucher)`, see `ya_data_channel::voucher`.
+    #[serde(with = "serde_bytes")]
+    pub voucher: Vec<u8>,
+    /// The ExeUnit endpoint's signed golem-p2p record.
+    #[serde(with = "serde_bytes")]
+    pub record: Vec<u8>,
+    /// Data channel protocol versions the ExeUnit speaks.
+    pub versions: Vec<u16>,
+}
+
+impl RpcMessage for DataChannelOffer {
+    const ID: &'static str = "DataChannelOffer";
+    type Item = DataChannelAccept;
+    type Error = RpcMessageError;
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataChannelAccept {
+    pub version: u16,
+    /// The requestor yagna endpoint's signed golem-p2p record.
+    #[serde(with = "serde_bytes")]
+    pub record: Vec<u8>,
+    /// Unix seconds; offer again before this.
+    pub admitted_until: u64,
+    /// Concurrent data streams the requestor serves for this endpoint.
+    pub max_streams: u16,
+}
+
 /// Local activity bus API (used by ExeUnit).
 ///
 /// Should be accessible only from local service bus (not via net ie. from remote hosts).
@@ -379,6 +414,52 @@ pub mod local {
         const ID: &'static str = "GetAgreementId";
         type Item = String;
         type Error = RpcMessageError;
+    }
+
+    /// Asks the provider yagna to offer a data channel to the requestor for
+    /// the ExeUnit endpoint of `record`. Authorized like `SetState`: by
+    /// knowing the activity ID.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct OpenDataChannel {
+        pub activity_id: String,
+        /// The ExeUnit endpoint's signed golem-p2p record.
+        #[serde(with = "serde_bytes")]
+        pub record: Vec<u8>,
+        pub versions: Vec<u16>,
+    }
+
+    impl RpcMessage for OpenDataChannel {
+        const ID: &'static str = "OpenDataChannel";
+        type Item = OpenDataChannelResult;
+        type Error = RpcMessageError;
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub enum OpenDataChannelResult {
+        Granted(DataChannelGrant),
+        /// Not now or not at all; the ExeUnit uses gftp over GSB.
+        #[serde(rename_all = "camelCase")]
+        Unavailable {
+            reason: String,
+            /// `None`: do not ask again during this activity.
+            retry_after_secs: Option<u32>,
+        },
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct DataChannelGrant {
+        pub version: u16,
+        pub requestor_id: NodeId,
+        #[serde(with = "serde_bytes")]
+        pub requestor_record: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        pub voucher: Vec<u8>,
+        /// Unix seconds.
+        pub admitted_until: u64,
+        pub max_streams: u16,
     }
 }
 

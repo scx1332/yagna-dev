@@ -70,6 +70,7 @@
 //! node logs that once.
 
 mod cli;
+mod data;
 mod neighbours;
 mod service;
 mod signer;

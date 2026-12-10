@@ -1,0 +1,36 @@
+[package]
+name = "ya-data-channel"
+version = "0.1.0"
+authors = ["Golem Factory <contact@golem.network>"]
+edition = "2021"
+description = "Direct golem-p2p data channel between an ExeUnit and the requestor's yagna"
+license = "GPL-3.0"
+
+[dependencies]
+# Same revision as ya-net. Without default features: the ExeUnit's endpoint
+# uses no directory.
+golem-p2p = { git = "https://github.com/golemfactory/golem-p2p", rev = "814c0a1ec8d5985a63c17df6521461660a65529c", default-features = false }
+# PEM parsing of the relay CA (already in the tree through rustls)
+rustls-pki-types = { version = "1", features = ["std"] }
+
+bytes = "1"
+futures = "0.3"
+hex = "0.4"
+log = "0.4"
+# Same versions as golem-p2p
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+sha2 = "0.11"
+sha3 = "0.12"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+env_logger = "0.7"
+# The signature format of yagna's identity service
+ethsign = "0.9"
+
+[lints]
+workspace = true

@@ -5,16 +5,19 @@ use actix::prelude::*;
 use anyhow::{bail, Context};
 use std::convert::TryFrom;
 use std::path::PathBuf;
+use std::rc::Rc;
 use structopt::clap;
 
 use ya_client_model::activity::ExeScriptCommand;
 use ya_core_model::activity;
 use ya_service_bus::RpcEnvelope;
-use ya_transfer::transfer::TransferService;
+use ya_transfer::transfer::{TransferService, TransferServiceContext};
+use ya_transfer::GftpDataPath;
 use ya_utils_path::normalize_path;
 
 use crate::acl::{AccessRole, Acl};
 use crate::agreement::Agreement;
+use crate::data_channel::{DataChannel, DataChannelService};
 use crate::error::Error;
 use crate::manifest::ManifestContext;
 use crate::message::{GetState, GetStateResponse, Register};
@@ -26,6 +29,7 @@ mod acl;
 pub mod agreement;
 #[cfg(feature = "sgx")]
 pub mod crypto;
+mod data_channel;
 pub mod error;
 mod handlers;
 pub mod logger;
@@ -389,12 +393,28 @@ pub async fn exe_unit(mut config: ExeUnitConfig) -> anyhow::Result<Addr<ExeUnit<
 
     log::debug!("ExeUnitContext args: {:?}", ctx);
 
+    let data_channel = DataChannel::start(
+        ctx.activity_id.clone(),
+        ctx.report_url.clone(),
+        ctx.agreement.inner.requestor_id().ok(),
+    );
+    let mut transfer_ctx = TransferServiceContext::from(&ctx);
+    transfer_ctx.gftp_data_path = data_channel
+        .clone()
+        .map(|channel| Rc::new(channel) as Rc<dyn GftpDataPath>);
+
     let counters = service::counters::build(&ctx, Some(1000), ctx.supervise.hardware).start();
-    let transfers = TransferService::new((&ctx).into()).start();
+    let transfers = TransferService::new(transfer_ctx).start();
     let runtime = RuntimeProcess::new(&ctx, config.binary).start();
     let exe_unit = ExeUnit::new(ctx, counters, transfers, runtime).start();
     let signals = SignalMonitor::new(exe_unit.clone()).start();
     exe_unit.send(Register(signals)).await?;
+    // Registered last: stopped after the transfers were aborted.
+    if let Some(channel) = data_channel {
+        exe_unit
+            .send(Register(DataChannelService(channel).start()))
+            .await?;
+    }
 
     Ok(exe_unit)
 }

@@ -8,6 +8,7 @@ pub use ya_client_model::activity::ACTIVITY_API_PATH;
 
 mod common;
 mod dao;
+mod data_channel;
 pub mod db;
 
 mod api;
