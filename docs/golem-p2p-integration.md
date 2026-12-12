@@ -35,14 +35,14 @@ Scope following decision 4, confirmed by the owner on 2026-12-06.
 | Backend | A third `NetType` next to `central` and `hybrid`, in `core/net/src/p2p/`, selected with `YA_NET_TYPE`. ya-relay code stays untouched until the new backend works. |
 | Reliable GSB calls | Unary, streaming and no-reply calls on `/net` and `/from`: one QUIC stream per call, framed with the existing codec of the hybrid backend. |
 | Transfer channel | `/transfer/...` over the same streams. Each call has its own stream, so a separate connection is not needed. |
-| Unreliable channel, VPN | `/udp/...` over reliable streams, as the `central` backend does: the pushes of one (caller, callee) pair go in order over one stream, so VPN packets are not reordered. VPN works, with lower performance under packet loss. No datagram API. |
+| Unreliable channel, VPN | `/udp/...` over reliable streams, as the `central` backend does: the pushes of one (caller, callee) pair go in order over one stream, so VPN packets are not reordered. VPN works, with lower performance under packet loss. QUIC datagrams for VPN packets behind `YA_NET_VPN_DATAGRAMS`, off by default (see Status). |
 | Broadcast | Market broadcasts go to neighbours returned by the directory, chosen as the relay server chooses them today. The neighbours query is an option of the golem-p2p directory, off by default: a directory does not list its nodes unless its operator turns that on. The directories of this network turn it on. It is needed for now; another way to find neighbours may replace it later. |
 | Identities | Default identity and unlocked aliases; lock and unlock events update the node record. |
 | Caller identity | `IncomingStream::from()`, verified by golem-p2p against the peer's signed record. |
 | Configuration | Lists of relay URLs (https) and directory URLs instead of `YA_NET_RELAY_HOST`. |
 | CLI and REST | `status`, `sessions`, `find`, `connect`, `disconnect`, `ping`, `list-neighbors`. `sockets` has no equivalent and is dropped. |
 
-Not in the first release: QUIC datagrams, peer exchange without a directory,
+Not in the first release: QUIC datagrams by default, peer exchange without a directory,
 closed-network membership, Windows and macOS validation beyond a build.
 
 ## Stages
@@ -150,6 +150,21 @@ Placeholders that later stages replace:
   then one `CallRequest` frame per push); up to 1024 wait for it, more are
   dropped. The receiver delivers them locally one by one, in order. Other
   no-reply pushes are still a stream each.
+* VPN packets as QUIC datagrams, `YA_NET_VPN_DATAGRAMS=off|recv|on`, default
+  `off`, which keeps the wire as above. `recv` answers binds but sends none;
+  `on` also sends. The sender binds each `/udp` address once on the push
+  stream (`/_dgram/bind`, answered on the stream's return half with a 2-byte
+  channel); then pushes that fit go as datagrams (`01`, channel u16 BE,
+  data), the rest on the stream. A receiver with `off` or an older version
+  answers no bind, so all stays on the stream. A frame too big for a datagram
+  from an ExeUnit (IPv4 with DF, IPv6 over 1280 bytes) gets an ICMP
+  "fragmentation needed" / "packet too big" once the limit has been stable
+  for 2 s (at most 10 per second); frames from the requestor's own VPN
+  stack, which ignores ICMP, use the stream instead. TCP SYNs get their MSS
+  clamped to the settled limit, before that to 1147 bytes.
+  `YA_NET_VPN_DATAGRAM_LIMIT` caps the frame size for tests. Counters (sent,
+  dropped, stream fallbacks, ICMP, binds) are logged at info level when a
+  push stream ends.
 * `yagna net sockets` is not implemented; `status` reports no rates, sessions
   no age.
 

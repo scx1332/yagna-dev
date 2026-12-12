@@ -96,6 +96,17 @@ pub struct Config {
     #[cfg(feature = "p2p-net")]
     #[structopt(long, env = "YA_DATA_CHANNEL", default_value = "off")]
     pub data_channel: DataChannelMode,
+    /// `p2p` net: VPN packets (`/udp` pushes) as QUIC datagrams (`off`,
+    /// `recv` or `on`). `off` keeps them on the ordered push stream; `recv`
+    /// takes datagrams from peers but sends none; `on` also sends them.
+    #[cfg(feature = "p2p-net")]
+    #[structopt(long, env = "YA_NET_VPN_DATAGRAMS", default_value = "off")]
+    pub vpn_datagrams: VpnDatagramMode,
+    /// `p2p` net, for tests: the largest frame sent as a datagram, in bytes,
+    /// below what the path allows.
+    #[cfg(feature = "p2p-net")]
+    #[structopt(long, env = "YA_NET_VPN_DATAGRAM_LIMIT")]
+    pub vpn_datagram_limit: Option<usize>,
     #[structopt(env = "YA_NET_BIND_URL", default_value = "udp://0.0.0.0:11500")]
     pub bind_url: Url,
     #[structopt(env = "YA_NET_BROADCAST_SIZE", default_value = "5")]
@@ -129,6 +140,30 @@ pub enum DataChannelMode {
     /// On, and ExeUnit endpoints use relays only, so requestors do not
     /// learn the addresses of provider machines.
     RelayOnly,
+}
+
+/// `YA_NET_VPN_DATAGRAMS`.
+#[cfg(feature = "p2p-net")]
+#[derive(EnumString, IntoStaticStr, Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[strum(serialize_all = "kebab-case")]
+pub enum VpnDatagramMode {
+    /// Pushes stay on the stream; binds from peers are skipped, as before.
+    #[default]
+    Off,
+    /// Binds from peers are answered; none is sent.
+    Recv,
+    On,
+}
+
+#[cfg(feature = "p2p-net")]
+impl VpnDatagramMode {
+    pub fn sends(self) -> bool {
+        self == VpnDatagramMode::On
+    }
+
+    pub fn receives(self) -> bool {
+        self != VpnDatagramMode::Off
+    }
 }
 
 /// One comma-separated item of `YA_NET_RELAY_URLS`: a relay URL, or the
@@ -233,6 +268,26 @@ mod relay_url_tests {
             assert_eq!(config.data_channel, mode);
         }
         assert!(Config::from_iter_safe(["", "--data-channel", "yes"]).is_err());
+    }
+
+    #[test]
+    fn vpn_datagrams_are_off_by_default() {
+        use super::VpnDatagramMode;
+        let config = Config::from_iter_safe([""]).unwrap();
+        assert_eq!(config.vpn_datagrams, VpnDatagramMode::Off);
+        assert_eq!(config.vpn_datagram_limit, None);
+        for (arg, mode, sends, receives) in [
+            ("off", VpnDatagramMode::Off, false, false),
+            ("recv", VpnDatagramMode::Recv, false, true),
+            ("on", VpnDatagramMode::On, true, true),
+        ] {
+            let config = Config::from_iter_safe(["", "--vpn-datagrams", arg]).unwrap();
+            assert_eq!(config.vpn_datagrams, mode);
+            assert_eq!((mode.sends(), mode.receives()), (sends, receives));
+        }
+        assert!(Config::from_iter_safe(["", "--vpn-datagrams", "yes"]).is_err());
+        let config = Config::from_iter_safe(["", "--vpn-datagram-limit", "1100"]).unwrap();
+        assert_eq!(config.vpn_datagram_limit, Some(1100));
     }
 
     #[test]

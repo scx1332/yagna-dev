@@ -12293,6 +12293,7 @@ dependencies = [
  "ya-service-api",
  "ya-service-api-interfaces",
  "ya-service-bus",
+ "ya-smoltcp",
  "ya-utils-networking",
 ]
 

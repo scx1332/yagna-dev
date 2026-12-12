@@ -63,6 +63,18 @@ impl DataChannel {
     pub(super) fn admissions(&self) -> &Admissions {
         &self.admissions
     }
+
+    /// A data channel with nothing bound or started, for tests of the
+    /// transport.
+    #[cfg(test)]
+    pub(super) fn for_tests(mode: DataChannelMode) -> Arc<Self> {
+        let (bridge_tx, _) = mpsc::channel(1);
+        Arc::new(DataChannel {
+            mode,
+            admissions: Arc::new(Admissions::default()),
+            server: Server::new(Arc::new(GftpBridge(bridge_tx)), Limits::default()),
+        })
+    }
 }
 
 /// What the transport does with an incoming stream, from its first 4 bytes.

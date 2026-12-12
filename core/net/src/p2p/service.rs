@@ -33,11 +33,12 @@ use ya_service_bus::{
 };
 
 use super::data::{self, DataChannel};
+use super::datagram::Datagrams;
 use super::neighbours::{self, Neighbourhood};
 use super::signer::{self, GsbSigner};
-use super::transport::{self, Incoming, Reply};
+use super::transport::{self, Incoming, Push, Reply};
 use crate::bcast::BCastService;
-use crate::config::{Config, RelayUrlItem};
+use crate::config::{Config, RelayUrlItem, VpnDatagramMode};
 use crate::hybrid::codec;
 use crate::hybrid::testing::{parse_from_to_addr, parse_net_to_addr};
 
@@ -85,7 +86,7 @@ pub(super) struct P2pNet {
     inner: Rc<Inner>,
 }
 
-type PushQueues = HashMap<(NodeId, NodeId), mpsc::Sender<Vec<u8>>>;
+type PushQueues = HashMap<(NodeId, NodeId), mpsc::Sender<Push>>;
 
 struct Inner {
     rt: Handle,
@@ -98,8 +99,13 @@ struct Inner {
     ids: RefCell<HashSet<NodeId>>,
     bcast: BCastService,
     data: Arc<DataChannel>,
+    datagrams: Arc<Datagrams>,
     /// Queues of the push streams of the unreliable channel, by (from, to).
     pushes: RefCell<PushQueues>,
+    /// What peers ask for, to the net thread; push streams send ICMP
+    /// errors for local senders there. Weak: the channel closes, and its
+    /// task ends, once the accept loop is gone.
+    incoming: mpsc::WeakSender<Incoming>,
     closed: Cell<bool>,
 }
 
@@ -185,9 +191,11 @@ impl P2pNet {
     }
 
     fn push_remote(&self, from: NodeId, to: NodeId, address: String, msg: &[u8]) {
-        let ordered = address.starts_with("/udp/");
+        if address.starts_with("/udp/") {
+            let data = msg.to_vec();
+            return self.push_ordered(from, to, Push { address, data });
+        }
         match encode_request(from, address, msg, true) {
-            Ok(request) if ordered => self.push_ordered(from, to, request),
             Ok(request) => {
                 self.inner
                     .rt
@@ -200,26 +208,31 @@ impl P2pNet {
     /// A push of the unreliable channel (`/udp`, the VPN's packets): queued
     /// for the push stream to `to`, which keeps the order; dropped if the
     /// queue is full.
-    fn push_ordered(&self, from: NodeId, to: NodeId, mut request: Vec<u8>) {
+    fn push_ordered(&self, from: NodeId, to: NodeId, mut push: Push) {
         let mut pushes = self.inner.pushes.borrow_mut();
         // A second round if the stream's task had ended (idle).
         for _ in 0..2 {
             let tx = pushes.entry((from, to)).or_insert_with(|| {
                 let (tx, rx) = mpsc::channel(transport::PUSH_QUEUE);
-                self.inner
-                    .rt
-                    .spawn(transport::push_stream(self.endpoint(), from, to, rx));
+                self.inner.rt.spawn(transport::push_stream(
+                    self.endpoint(),
+                    from,
+                    to,
+                    rx,
+                    self.inner.datagrams.clone(),
+                    self.inner.incoming.clone(),
+                ));
                 tx
             });
-            match tx.try_send(request) {
+            match tx.try_send(push) {
                 Ok(()) => return,
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     log::trace!("Net: push queue to {to} full, push dropped");
                     return;
                 }
-                Err(mpsc::error::TrySendError::Closed(r)) => {
+                Err(mpsc::error::TrySendError::Closed(p)) => {
                     pushes.remove(&(from, to));
-                    request = r;
+                    push = p;
                 }
             }
         }
@@ -400,6 +413,15 @@ pub(super) async fn start_network(config: Arc<Config>, rt: Handle) -> anyhow::Re
         config.broadcast_size.max(config.pub_broadcast_size) as usize,
     ));
     let data = data::start(&config, &rt, &ep);
+    let datagrams = Datagrams::new(config.vpn_datagrams, config.vpn_datagram_limit);
+    if config.vpn_datagrams != VpnDatagramMode::Off {
+        log::info!(
+            "VPN datagrams: {:?}, frame limit {:?}",
+            config.vpn_datagrams,
+            config.vpn_datagram_limit
+        );
+    }
+    let (incoming_tx, incoming_rx) = mpsc::channel(256);
     let net = P2pNet {
         inner: Rc::new(Inner {
             rt,
@@ -411,7 +433,9 @@ pub(super) async fn start_network(config: Arc<Config>, rt: Handle) -> anyhow::Re
             ids: RefCell::new(ids.all),
             bcast: BCastService::default(),
             data,
+            datagrams: datagrams.clone(),
             pushes: RefCell::new(HashMap::new()),
+            incoming: incoming_tx.downgrade(),
             closed: Cell::new(false),
         }),
     };
@@ -422,12 +446,12 @@ pub(super) async fn start_network(config: Arc<Config>, rt: Handle) -> anyhow::Re
     bind_neighbourhood_bcast(&net).await?;
     bind_identity_events(&net).await;
 
-    let (incoming_tx, incoming_rx) = mpsc::channel(256);
     tokio::task::spawn_local(dispatch_incoming(net.clone(), incoming_rx));
     net.inner.rt.spawn(transport::accept_loop(
         net.endpoint(),
         incoming_tx,
         net.data(),
+        datagrams,
     ));
 
     Ok(net)

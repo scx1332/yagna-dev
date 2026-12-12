@@ -11,6 +11,7 @@ pub mod hybrid;
 #[cfg(feature = "p2p-net")]
 pub mod p2p;
 mod service;
+pub mod vpn;
 
 mod cli;
 mod config;

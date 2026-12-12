@@ -68,6 +68,17 @@
 //! before it was taken: handed over at once, pushes that found the VPN
 //! actor's mailbox full overtook each other again.
 //!
+//! With `YA_NET_VPN_DATAGRAMS=on` (off by default; `recv` only answers),
+//! the push stream also binds a channel per address with the receiver, and
+//! pushes that fit then go as QUIC datagrams on the stream's connection,
+//! 3 bytes of header and the push data ([`datagram`]). A frame too big for a
+//! datagram goes on the stream, or, if it is an IPv4 DF or large IPv6
+//! packet from an ExeUnit and the limit is settled, is dropped with an ICMP
+//! "too big" back to its sender; TCP SYNs get their MSS clamped
+//! ([`router`]). Frames from the node's own VPN stack (`crate::vpn`) never
+//! get ICMP. A receiver without the switch skips binds as unknown addresses,
+//! so the sender keeps to the stream.
+//!
 //! # Broadcasts
 //!
 //! A broadcast goes to as many nodes as in the `hybrid` backend: the peers
@@ -79,7 +90,9 @@
 
 mod cli;
 mod data;
+mod datagram;
 mod neighbours;
+mod router;
 mod service;
 mod signer;
 mod transport;

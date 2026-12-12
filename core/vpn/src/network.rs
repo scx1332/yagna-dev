@@ -216,6 +216,9 @@ pub struct Vpn {
     stack_network: net::Network,
     connections_tcp: HashMap<SocketDesc, InternalTcpConnection>,
     connections_raw: HashMap<RawSocketDesc, InternalRawConnection>,
+    /// Tells the net that this network's frames come from our smoltcp
+    /// stack, which ignores ICMP errors.
+    _local_stack: ya_net::vpn::LocalStack,
 }
 
 impl Vpn {
@@ -224,12 +227,14 @@ impl Vpn {
         vpn: Network<network::DuoEndpoint<Endpoint>>,
         stack_network: net::Network,
     ) -> Self {
+        let _local_stack = ya_net::vpn::local_stack(vpn.id());
         Self {
             node_id: node_id.to_string(),
             vpn,
             stack_network,
             connections_tcp: Default::default(),
             connections_raw: Default::default(),
+            _local_stack,
         }
     }
 }
