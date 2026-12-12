@@ -84,6 +84,7 @@ thiserror = "1.0"
 # keep the "rt-multi-thread" feature
 async-stream = "0.3.5"
 tokio = {version = "1", features = [
+  "macros",
   "process",
   "signal",
   "time",

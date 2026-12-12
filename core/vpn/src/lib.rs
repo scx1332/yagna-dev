@@ -4,6 +4,7 @@ mod message;
 mod network;
 mod requestor;
 mod service;
+mod tcp_proxy;
 
 pub use self::service::VpnService;
 

@@ -52,6 +52,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(structopt::StructOpt, Debug)]
 #[structopt(global_setting = clap::AppSettings::ColoredHelp)]
 #[structopt(version = ya_compile_time_utils::version_describe!())]
+#[structopt(after_help = "ENVIRONMENT:
+    YA_VPN_TCP_PROXY=off|on    Experimental VPN TCP proxy (default: off). With `on`, a VM
+                               with VPN networks takes TCP connections from the requestor
+                               over GSB; the runtime needs the `vpn-connect` capability.")]
 pub struct Cli {
     /// Runtime binary path
     #[structopt(long, short)]

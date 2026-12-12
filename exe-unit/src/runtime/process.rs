@@ -13,6 +13,7 @@ use tokio::process::Command;
 
 use ya_agreement_utils::agreement::OfferTemplate;
 use ya_client_model::activity::{CommandOutput, ExeScriptCommand};
+use ya_client_model::NodeId;
 use ya_manifest_utils::Feature;
 use ya_runtime_api::server::{spawn, RunProcess, RuntimeControl, RuntimeService};
 use ya_utils_process::{kill, ProcessTree, SystemError};
@@ -25,6 +26,7 @@ use crate::message::{
 };
 use crate::network::inet::start_inet;
 use crate::network::inet::Inet;
+use crate::network::tcp_proxy::{start_tcp_proxy, TcpProxy};
 use crate::network::vpn::{start_vpn, Vpn};
 use crate::network::Endpoint;
 use crate::output::forward_output;
@@ -68,6 +70,7 @@ pub struct RuntimeProcess {
     monitor: Option<EventMonitor>,
     acl: Acl,
     vpn: Option<Addr<Vpn>>,
+    tcp_proxy: Option<Addr<TcpProxy>>,
     inet: Option<Addr<Inet>>,
 }
 
@@ -82,6 +85,7 @@ impl RuntimeProcess {
             monitor: None,
             acl: ctx.acl.clone(),
             vpn: None,
+            tcp_proxy: None,
             inet: None,
         }
     }
@@ -405,6 +409,16 @@ impl RuntimeProcess {
                     if let Some(vpn) = start_vpn(endpoint, acl, &service_, &deployment).await? {
                         address.send(SetVpnService(vpn)).await?;
                     }
+                    if let Some(proxy) = start_tcp_proxy(
+                        &service_,
+                        &deployment,
+                        rt_ctx.requestor_id,
+                        &rt_ctx.runtime_capabilities,
+                    )
+                    .await
+                    {
+                        address.send(SetTcpProxyService(proxy)).await?;
+                    }
                 }
 
                 Ok::<_, Error>(())
@@ -554,6 +568,16 @@ impl Handler<SetVpnService> for RuntimeProcess {
     }
 }
 
+impl Handler<SetTcpProxyService> for RuntimeProcess {
+    type Result = <SetTcpProxyService as Message>::Result;
+
+    fn handle(&mut self, msg: SetTcpProxyService, _: &mut Self::Context) -> Self::Result {
+        if let Some(proxy) = self.tcp_proxy.replace(msg.0) {
+            proxy.do_send(Shutdown(ShutdownReason::Interrupted(0)));
+        }
+    }
+}
+
 impl Handler<SetInetService> for RuntimeProcess {
     type Result = <SetVpnService as Message>::Result;
 
@@ -587,12 +611,17 @@ impl Handler<Shutdown> for RuntimeProcess {
         let timeout = process_kill_timeout_seconds();
         let proc = self.service.take();
         let vpn = self.vpn.take();
+        let tcp_proxy = self.tcp_proxy.take();
         let inet = self.inet.take();
         let mut children = std::mem::take(&mut self.children);
 
         log::info!("Shutting down the runtime process: {:?}", msg.0);
 
         async move {
+            // Resets the proxied connections while the VM still runs.
+            if let Some(tcp_proxy) = tcp_proxy {
+                let _ = tcp_proxy.send(Shutdown(ShutdownReason::Finished)).await;
+            }
             if let Some(vpn) = vpn {
                 let _ = vpn.send(Shutdown(ShutdownReason::Finished)).await;
             }
@@ -617,6 +646,9 @@ struct RuntimeProcessContext {
     supervise_hardware: bool,
     infrastructure: HashMap<String, f64>,
     manifest: ManifestContext,
+    requestor_id: Option<NodeId>,
+    /// `golem.runtime.capabilities` of the agreement's offer.
+    runtime_capabilities: Vec<String>,
 }
 
 impl<'a> From<&'a ExeUnitContext> for RuntimeProcessContext {
@@ -628,6 +660,12 @@ impl<'a> From<&'a ExeUnitContext> for RuntimeProcessContext {
             supervise_hardware: ctx.supervise.hardware,
             infrastructure: ctx.agreement.infrastructure.clone(),
             manifest: ctx.supervise.manifest.clone(),
+            requestor_id: ctx.agreement.inner.requestor_id().ok(),
+            runtime_capabilities: ctx
+                .agreement
+                .inner
+                .get_property("offer.properties.golem.runtime.capabilities")
+                .unwrap_or_default(),
         }
     }
 }
@@ -872,6 +910,10 @@ struct SetProcessService(ProcessService);
 #[derive(Message)]
 #[rtype("()")]
 struct SetVpnService(Addr<Vpn>);
+
+#[derive(Message)]
+#[rtype("()")]
+struct SetTcpProxyService(Addr<TcpProxy>);
 
 #[derive(Message)]
 #[rtype("()")]

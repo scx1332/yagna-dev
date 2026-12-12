@@ -264,6 +264,33 @@ Found, not changed (each is a choice, not a slip):
 
 Not tested: payments, a provider running tasks, VPN, goth.
 
+## Experimental: VPN TCP proxy
+
+`YA_VPN_TCP_PROXY` turns it on. It is experimental and `off` by default on
+both sides; with `off` nothing changes. Design: `docs/vpn-tcp-proxy-design.md`
+(stages 1 to 3, with last hop (a) only).
+
+* The websocket of `GET /net-api/v1/net/{net}/tcp/{ip}/{port}` keeps its URL
+  and status codes, but its bytes go over GSB (`VpnTcpOpen`, `VpnTcpWrite` at
+  `/public/vpn/{net}/tcp/{ip}`) to the provider's exe-unit. The exe-unit
+  asks the runtime for a `VPN_CONNECT` socket, and the runtime's guest agent
+  opens the connection inside the VM. Neither side runs a TCP stack for it.
+* Requestor: `off`, `auto` (frames for a provider without the proxy, kept for
+  10 minutes per network and IP; never after a proxy error) or `on` (502 for
+  a provider without it).
+* Exe-unit (from the provider's environment): `off` or `on`. With `on` the
+  proxy runs only if the runtime has the `vpn-connect` capability and accepts
+  `VPN_CONNECT`.
+* Bounds in the exe-unit: only the agreement's requestor, only this VM's
+  own VPN address, 32 connections, 10 opens per second (burst 20), writes
+  up to 1 MiB, a connect timeout up to 30 s; every connection is reset when
+  the activity ends. The requestor resets its connections when it removes
+  the network (the exe-unit is not told about that).
+* Close rules: the client's websocket `Close` sends a FIN to the VM; the VM's
+  FIN gives `Close(1000)`, its reset `Close(1011)`; a client that is gone,
+  silent for 10 s, or does not answer our `Close` in 10 s resets the
+  connection in the VM.
+
 ## Changes needed in golem-p2p
 
 In priority order, for the first release:

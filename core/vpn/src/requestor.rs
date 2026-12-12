@@ -2,6 +2,7 @@
 
 use crate::message::*;
 use crate::network::{Vpn, VpnSupervisor};
+use crate::tcp_proxy;
 use actix::prelude::*;
 use actix_web::{web, HttpRequest, HttpResponse, Responder, ResponseError};
 use actix_web_actors::ws;
@@ -217,6 +218,16 @@ async fn connect_tcp(
         let supervisor = vpn_sup.lock().await;
         supervisor.get_network(&identity.identity, &path.net_id)?
     };
+    let mode = tcp_proxy::mode();
+    if mode != tcp_proxy::Mode::Off {
+        let response = ws::handshake(&req).map_err(actix_web::Error::from)?;
+        let (net_id, ip) = (&path.net_id, &path.ip);
+        if let Some(conn) =
+            tcp_proxy::open(mode, &vpn, identity.identity, net_id, ip, path.port).await?
+        {
+            return Ok(conn.serve(response, stream));
+        }
+    }
     let conn = vpn
         .send(ConnectTcp {
             protocol: Protocol::Tcp,
@@ -569,6 +580,8 @@ enum ApiError {
     WebError(#[from] actix_web::Error),
     #[error(transparent)]
     Vpn(#[from] VpnError),
+    #[error(transparent)]
+    TcpProxy(#[from] tcp_proxy::Error),
 }
 
 impl ResponseError for ApiError {
@@ -588,6 +601,7 @@ impl ResponseError for ApiError {
             Self::ChannelError(_) | Self::WebError(_) => {
                 HttpResponse::BadRequest().json(ErrorMessage::new(self))
             }
+            Self::TcpProxy(err) => HttpResponse::build(err.status()).json(ErrorMessage::new(err)),
         }
     }
 }

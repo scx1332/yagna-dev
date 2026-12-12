@@ -26,6 +26,8 @@ use crate::state::DeploymentNetwork;
 use crate::Result;
 
 pub(crate) mod inet;
+pub(crate) mod tcp_proxy;
+mod vm_connect;
 pub(crate) mod vpn;
 
 type SocketChannel = (

@@ -13119,10 +13119,14 @@ name = "ya-vpn"
 version = "0.2.0"
 dependencies = [
  "actix",
+ "actix-codec",
+ "actix-http",
  "actix-rt",
+ "actix-test",
  "actix-web",
  "actix-web-actors",
  "anyhow",
+ "awc",
  "bytes 1.11.1",
  "env_logger 0.7.1",
  "futures 0.3.31",
@@ -13147,6 +13151,7 @@ dependencies = [
  "ya-net",
  "ya-packet-trace 0.1.0 (git+https://github.com/golemfactory/ya-packet-trace)",
  "ya-persistence",
+ "ya-sb-router",
  "ya-service-api",
  "ya-service-api-interfaces",
  "ya-service-api-web",

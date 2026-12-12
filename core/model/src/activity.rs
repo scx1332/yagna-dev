@@ -30,6 +30,13 @@ pub mod exeunit {
     pub fn network_id(network_id: &str) -> String {
         format!("/public/vpn/{}", network_id)
     }
+
+    /// Public bus address of the VPN TCP proxy for the VM with address `ip`
+    /// in network `network_id` ([`VpnTcpOpen`](super::VpnTcpOpen),
+    /// [`VpnTcpWrite`](super::VpnTcpWrite)).
+    pub fn network_tcp_id(network_id: &str, ip: &str) -> String {
+        format!("/public/vpn/{}/tcp/{}", network_id, ip)
+    }
 }
 
 // --------
@@ -188,6 +195,100 @@ impl RpcMessage for VpnPacket {
     const ID: &'static str = "VpnPacket";
     type Item = ();
     type Error = RpcMessageError;
+}
+
+/// Experimental VPN TCP proxy (`YA_VPN_TCP_PROXY`): opens a TCP connection
+/// to `port` of the VM at the address the call is sent to
+/// ([`exeunit::network_tcp_id`]). The reply stream lives as long as the
+/// connection: `Connected` first, then `Data` and at most one `Eof`, then
+/// `Closed`; or an error. Dropping the stream resets the connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnTcpOpen {
+    /// [`VpnTcpOpen::VERSION`].
+    pub version: u16,
+    /// Chosen by the caller: 128 random bits, hex.
+    pub conn_id: String,
+    pub port: u16,
+    /// The ExeUnit caps it at 30 s.
+    pub connect_timeout_ms: u32,
+}
+
+impl VpnTcpOpen {
+    pub const VERSION: u16 = 1;
+}
+
+impl RpcStreamMessage for VpnTcpOpen {
+    const ID: &'static str = "VpnTcpOpen";
+    type Item = VpnTcpEvent;
+    type Error = VpnTcpError;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VpnTcpEvent {
+    /// The first item, once. `local_port` is the port the VM sees the
+    /// connection come from.
+    #[serde(rename_all = "camelCase")]
+    Connected { local_port: u16 },
+    /// 1 to 64 KiB of bytes from the VM.
+    Data(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// The VM sent FIN: no more `Data`.
+    Eof,
+    /// Both directions are done; the last item.
+    Closed,
+}
+
+/// Bytes for a connection opened with [`VpnTcpOpen`], sent to the same
+/// address. Writes of a connection are sequential: the next one is sent
+/// after the reply to the one before. Answered once the bytes are taken by
+/// the VM side, with the number of bytes taken so far.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnTcpWrite {
+    pub conn_id: String,
+    /// Must equal the number of bytes taken so far.
+    pub offset: u64,
+    /// At most [`VpnTcpWrite::MAX_DATA`] bytes.
+    #[serde(with = "serde_bytes")]
+    pub data: Vec<u8>,
+    /// FIN to the VM after `data`.
+    pub fin: bool,
+    /// Abort the connection (RST to the VM); `data` and `fin` are ignored.
+    pub reset: bool,
+}
+
+impl VpnTcpWrite {
+    pub const MAX_DATA: usize = 1024 * 1024;
+}
+
+impl RpcMessage for VpnTcpWrite {
+    const ID: &'static str = "VpnTcpWrite";
+    type Item = u64;
+    type Error = VpnTcpError;
+}
+
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VpnTcpError {
+    #[error("connection refused")]
+    Refused,
+    #[error("connect timeout")]
+    Timeout,
+    #[error("unreachable")]
+    Unreachable,
+    #[error("forbidden")]
+    Forbidden,
+    #[error("too many connections")]
+    Busy,
+    #[error("bad request: {0}")]
+    BadRequest(String),
+    #[error("connection reset")]
+    Reset,
+    #[error("unknown connection")]
+    UnknownConnection,
+    #[error("internal error: {0}")]
+    Internal(String),
 }
 
 pub mod sgx {
