@@ -26,6 +26,26 @@ Taken by the owner on 2026-12-06:
    node joins the new network unless told otherwise. Release builds are
    Linux only for now (no Windows, macOS or Debian packages).
 
+Taken on 2026-12-12:
+
+6. **The VPN keeps its TCP stack and its versions for now.** The requestor's
+   VPN stays on `ya-smoltcp` 0.1.0 (smoltcp 0.8.1 under another name) through
+   `ya-relay-stack` 0.5.0, and VPN traffic stays Ethernet frames through the
+   tunnel. The old ya-relay backend keeps `ya-relay-stack` 0.5.1 on smoltcp
+   0.10. What was looked at and not taken:
+   * **A TCP proxy with the connection opened inside the VM** (no TCP stack
+     on the requestor). It measured about 3 times faster, but it was dropped:
+     a user-space stack may be slower, but it does not touch the VM's real
+     interfaces, so it has no side effects there.
+   * **Moving to smoltcp 0.14.** Upstream rewrote much of the API since 0.8,
+     and 0.14 has a fixed minimum retransmit timeout of 1 s. In a simulation
+     it was never faster on this path and was slower under loss.
+   * **A backport of the upstream retransmit timer fix** (`ya-smoltcp` 0.1.1,
+     branch `ya-smoltcp-timer-fix` of `scx1332/smoltcp`) **and a 512 KiB send
+     buffer.** Not merged. On two machines the larger buffer raised a single
+     upload from about 3.4 to 13 MiB/s, but 8 parallel uploads fell from
+     about 5 to under 1 MiB/s, and the measurement was not finished.
+
 ## What the first release contains
 
 Scope following decision 4, confirmed by the owner on 2026-12-06.
