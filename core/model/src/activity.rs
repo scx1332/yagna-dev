@@ -215,7 +215,12 @@ pub struct VpnTcpOpen {
 }
 
 impl VpnTcpOpen {
-    pub const VERSION: u16 = 1;
+    /// 2: up to [`VpnTcpWrite::MAX_IN_FLIGHT`] writes on their way at once.
+    /// 1: one write at a time.
+    /// The ExeUnit takes both.
+    pub const VERSION: u16 = 2;
+    /// The oldest version the ExeUnit takes.
+    pub const MIN_VERSION: u16 = 1;
 }
 
 impl RpcStreamMessage for VpnTcpOpen {
@@ -240,14 +245,17 @@ pub enum VpnTcpEvent {
 }
 
 /// Bytes for a connection opened with [`VpnTcpOpen`], sent to the same
-/// address. Writes of a connection are sequential: the next one is sent
-/// after the reply to the one before. Answered once the bytes are taken by
-/// the VM side, with the number of bytes taken so far.
+/// address. Up to [`VpnTcpWrite::MAX_IN_FLIGHT`] writes of a connection, with
+/// [`VpnTcpWrite::MAX_IN_FLIGHT_DATA`] bytes in all, may be on their way at
+/// once, and they may arrive in any order: the ExeUnit passes a write on to
+/// the VM side only once all bytes before its `offset` are taken. Answered
+/// once the bytes are taken by the VM side, with the number of bytes taken
+/// so far (`offset` plus the length of `data`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VpnTcpWrite {
     pub conn_id: String,
-    /// Must equal the number of bytes taken so far.
+    /// The number of bytes of the connection that come before `data`.
     pub offset: u64,
     /// At most [`VpnTcpWrite::MAX_DATA`] bytes.
     #[serde(with = "serde_bytes")]
@@ -260,6 +268,12 @@ pub struct VpnTcpWrite {
 
 impl VpnTcpWrite {
     pub const MAX_DATA: usize = 1024 * 1024;
+    /// Writes of one connection on their way at once.
+    pub const MAX_IN_FLIGHT: usize = 4;
+    /// Bytes of one connection on their way at once (the data of its
+    /// writes on their way), and how far beyond the bytes taken so far the
+    /// data of a write may end.
+    pub const MAX_IN_FLIGHT_DATA: usize = 2 * 1024 * 1024;
 }
 
 impl RpcMessage for VpnTcpWrite {

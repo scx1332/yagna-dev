@@ -263,6 +263,10 @@ pub(crate) mod fake_agent {
     pub const RESET: u16 = 9;
     /// Sends `BULK_LEN` bytes of [`pattern`] while reading, then FIN.
     pub const BULK: u16 = 10;
+    /// Reads nothing for `HOLD`, then resets: the runtime closes the socket.
+    pub const HOLD_RESET: u16 = 11;
+
+    pub const HOLD: Duration = Duration::from_millis(500);
 
     pub const BANNER_BYTES: &[u8] = b"SSH-2.0-fake\r\n";
     pub const BULK_LEN: usize = 64 * 1024 * 1024;
@@ -367,6 +371,10 @@ pub(crate) mod fake_agent {
             }
             RESET => {
                 write_all(&stream, b"x").await.unwrap();
+                return;
+            }
+            HOLD_RESET => {
+                tokio::time::sleep(HOLD).await;
                 return;
             }
             BULK => {
