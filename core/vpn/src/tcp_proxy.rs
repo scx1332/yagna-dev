@@ -9,7 +9,7 @@
 //! * `off`: only the frame path, as before.
 //! * `auto`: the proxy; the frame path for a provider whose bus has no such
 //!   service (an exe-unit without the proxy), remembered per (network, IP)
-//!   for 10 minutes. Any other error is the answer: no fallback.
+//!   for 10 minutes. An error of the exe-unit is the answer: no fallback.
 //! * `on`: only the proxy; 502 for a provider without it.
 //!
 //! Memory per connection is bounded both ways: about 1 MiB of client bytes
@@ -32,7 +32,7 @@ use actix_web::http::StatusCode;
 use actix_web::{web, HttpResponse, HttpResponseBuilder};
 use actix_web_actors::ws::{CloseCode, CloseReason, Frame, Message};
 use bytes::{Bytes, BytesMut};
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use futures::future::{poll_fn, LocalBoxFuture};
 use futures::stream::LocalBoxStream;
 use futures::{FutureExt, Stream, StreamExt};
@@ -43,7 +43,7 @@ use ya_core_model::activity::exeunit::network_tcp_id;
 use ya_core_model::activity::{VpnTcpError, VpnTcpEvent, VpnTcpOpen, VpnTcpWrite};
 use ya_net::RemoteEndpoint;
 use ya_service_bus::typed::Endpoint;
-use ya_service_bus::Error as BusError;
+use ya_service_bus::{Error as BusError, RpcMessage};
 
 use crate::message::GetNodes;
 use crate::network::Vpn;
@@ -182,6 +182,16 @@ pub(crate) async fn open(
         .boxed_local();
 
     let first = tokio::time::timeout(FIRST_ANSWER_TIMEOUT, events.next()).await;
+    // A bus error of a call to a remote node reaches us only as the end of
+    // the stream: `ya-net` serves `/from` with GSB's untyped stream handler,
+    // which stops at the first error and drops it. So an end with no answer
+    // is how a provider without the proxy looks (its router has no such
+    // endpoint). A provider that is not reached looks the same; `auto` then
+    // tries frames too. Errors of the exe-unit (`VpnTcpError`) arrive.
+    let first = match first {
+        Ok(None) => Ok(Some(Err(BusError::NoEndpoint("no answer".into())))),
+        first => first,
+    };
     let error = match first {
         Ok(Some(Ok(Ok(VpnTcpEvent::Connected { local_port })))) => {
             log::info!("[tcp-proxy] {label}: connected from port {local_port} of the VM");
@@ -229,7 +239,15 @@ impl Connection {
     /// connection ends.
     pub fn serve(self, mut response: HttpResponseBuilder, payload: web::Payload) -> HttpResponse {
         let (out, body) = mpsc::channel(OUT_FRAMES);
-        actix_web::rt::spawn(self.run(client_frames(payload), out));
+        // When the client's TCP connection ends, actix (3.11) marks the
+        // request's payload as ended but does not wake its reader; it drops
+        // the response body, though. `gone` sees that at once.
+        let (gone_tx, gone) = oneshot::channel::<()>();
+        let body = body.map(move |frame| {
+            let _gone = &gone_tx;
+            frame
+        });
+        actix_web::rt::spawn(self.run(client_frames(payload), out, gone));
         response.streaming(body)
     }
 
@@ -237,6 +255,7 @@ impl Connection {
         self,
         mut frames: LocalBoxStream<'static, Result<Frame, String>>,
         mut out: mpsc::Sender<Result<Bytes, Infallible>>,
+        mut gone: oneshot::Receiver<()>,
     ) {
         let Connection {
             endpoint,
@@ -253,7 +272,7 @@ impl Connection {
         let end = loop {
             if write.is_none() && !s.events_done {
                 if let Some(msg) = s.next_write() {
-                    write = Some(endpoint.call(msg).boxed_local());
+                    write = Some(call_write(&endpoint, &msg));
                 }
             }
             if s.events_done && !s.has_out() {
@@ -270,6 +289,7 @@ impl Connection {
                     Some(Err(e)) => break Err(format!("websocket: {e}")),
                     None => break Err("the client went away".into()),
                 },
+                _ = &mut gone => break Err("the client went away".into()),
                 event = events.next(), if s.pending.is_empty() && !s.events_done => {
                     if let Some(abort) = s.on_event(event) {
                         break Err(abort);
@@ -327,11 +347,38 @@ impl Connection {
                         fin: false,
                         reset: true,
                     };
-                    actix_web::rt::spawn(endpoint.call(reset).map(|_| ()));
+                    actix_web::rt::spawn(call_write(&endpoint, &reset).map(|_| ()));
                 }
             }
         }
     }
+}
+
+/// Sends a write with its body not compressed. In yagna the bus compresses
+/// every body it serializes (zlib level 6, `ya-net` turns it on): for the
+/// opaque bytes of a TCP connection that costs about 40 ms of CPU per MiB,
+/// one write after the other, and saves nothing. The exe-unit's handler
+/// reads both forms.
+fn call_write(endpoint: &Endpoint, msg: &VpnTcpWrite) -> LocalBoxFuture<'static, WriteResult> {
+    // The bus's own format (`flex`, its default), without the compression.
+    let body = match flexbuffers::to_vec(msg) {
+        Ok(body) => body,
+        Err(e) => {
+            let e = VpnTcpError::Internal(format!("encoding a write: {e}"));
+            return futures::future::ready(Ok(Err(e))).boxed_local();
+        }
+    };
+    let addr = format!("{}/{}", endpoint.addr(), VpnTcpWrite::ID);
+    ya_service_bus::typed::service(&addr)
+        .call_raw_as("local", body)
+        .map(|reply| {
+            let reply = reply?;
+            if reply.is_empty() {
+                return Err(BusError::GsbFailure("empty response".into()));
+            }
+            Ok(ya_service_bus::serialization::from_slice(&reply)?)
+        })
+        .boxed_local()
 }
 
 /// The state of one websocket session.
@@ -597,6 +644,9 @@ mod tests {
     const FORBIDDEN: u16 = 3;
     const BUSY: u16 = 4;
     const UNREACHABLE: u16 = 5;
+    /// Drops the reply stream with no item: how a provider without the
+    /// proxy answers through `ya-net` (a bus error is dropped on the way).
+    const NO_ANSWER: u16 = 6;
     /// Sends back what it gets; `Eof` and `Closed` after the FIN.
     const ECHO: u16 = 7;
     /// `BANNER_BYTES` and `Eof` at once; `Closed` after the FIN.
@@ -678,6 +728,9 @@ mod tests {
             };
             if let Some(e) = error {
                 let _ = reply.try_send(Err(e));
+                return Ok(());
+            }
+            if body.port == NO_ANSWER {
                 return Ok(());
             }
             let _ = reply.try_send(Ok(VpnTcpEvent::Connected { local_port: 40000 }));
@@ -959,6 +1012,7 @@ mod tests {
             (FORBIDDEN, StatusCode::FORBIDDEN),
             (BUSY, StatusCode::SERVICE_UNAVAILABLE),
             (UNREACHABLE, StatusCode::GATEWAY_TIMEOUT),
+            (NO_ANSWER, StatusCode::BAD_GATEWAY),
         ] {
             assert_eq!(f.status(VM_IP, port).await, status, "port {}", port);
         }
@@ -975,8 +1029,20 @@ mod tests {
         }
         assert_eq!(
             f.log.borrow().opens,
-            [REFUSED, TIMEOUT, FORBIDDEN, BUSY, UNREACHABLE]
+            [REFUSED, TIMEOUT, FORBIDDEN, BUSY, UNREACHABLE, NO_ANSWER]
         );
+    }
+
+    /// A stream that ends with no answer is a provider without the proxy.
+    #[actix_rt::test]
+    async fn auto_falls_back_on_no_answer() {
+        let mut f = Fixture::new("auto").await;
+        assert_eq!(
+            f.status(VM_IP, NO_ANSWER).await,
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        assert!(not_offered(&f.net_id, VM_IP.parse().unwrap()));
+        assert_eq!(f.log.borrow().opens, [NO_ANSWER]);
     }
 
     /// A proxy error is the answer, in `auto` too; only a provider without
@@ -1070,9 +1136,12 @@ mod tests {
             .unwrap();
         let log = f.log.clone();
         until("the write", || log.borrow().received.len() == 3).await;
+        let dropped = Instant::now();
         drop(ws);
         until("the reset", || log.borrow().resets == 1).await;
         assert!(!log.borrow().fin);
+        // At once, not at the next heartbeat.
+        assert!(dropped.elapsed() < Duration::from_secs(1));
     }
 
     #[actix_rt::test]
