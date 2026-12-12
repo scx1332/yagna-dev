@@ -34,9 +34,12 @@ Taken on 2026-12-12:
    tunnel. The old ya-relay backend keeps `ya-relay-stack` 0.5.1 on smoltcp
    0.10. What was looked at and not taken:
    * **A TCP proxy with the connection opened inside the VM** (no TCP stack
-     on the requestor). It measured about 3 times faster, but it was dropped:
-     a user-space stack may be slower, but it does not touch the VM's real
-     interfaces, so it has no side effects there.
+     on the requestor for a proxied connection). It measured about 3 times
+     faster. It was dropped on 2026-12-12 and taken up again the same day as
+     an experiment on this branch (see "Experimental: VPN TCP proxy"): TCP
+     runs only inside the VM, and no interface of the requestor's or the
+     provider's machine is used. The stack above stays the default and the
+     fallback.
    * **Moving to smoltcp 0.14.** Upstream rewrote much of the API since 0.8,
      and 0.14 has a fixed minimum retransmit timeout of 1 s. In a simulation
      it was never faster on this path and was slower under loss.
