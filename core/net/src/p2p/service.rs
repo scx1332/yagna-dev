@@ -36,7 +36,7 @@ use super::data::{self, DataChannel};
 use super::datagram::Datagrams;
 use super::neighbours::{self, Neighbourhood};
 use super::signer::{self, GsbSigner};
-use super::transport::{self, Incoming, Push, Reply};
+use super::transport::{self, Incoming, Push, PushQueue, Reply};
 use crate::bcast::BCastService;
 use crate::config::{Config, RelayUrlItem, VpnDatagramMode};
 use crate::hybrid::codec;
@@ -86,7 +86,7 @@ pub(super) struct P2pNet {
     inner: Rc<Inner>,
 }
 
-type PushQueues = HashMap<(NodeId, NodeId), mpsc::Sender<Push>>;
+type PushQueues = HashMap<(NodeId, NodeId), PushQueue>;
 
 struct Inner {
     rt: Handle,
@@ -212,19 +212,20 @@ impl P2pNet {
         let mut pushes = self.inner.pushes.borrow_mut();
         // A second round if the stream's task had ended (idle).
         for _ in 0..2 {
-            let tx = pushes.entry((from, to)).or_insert_with(|| {
-                let (tx, rx) = mpsc::channel(transport::PUSH_QUEUE);
+            let queue = pushes.entry((from, to)).or_insert_with(|| {
+                let (queue, rx, counters) = PushQueue::new();
                 self.inner.rt.spawn(transport::push_stream(
                     self.endpoint(),
                     from,
                     to,
                     rx,
+                    counters,
                     self.inner.datagrams.clone(),
                     self.inner.incoming.clone(),
                 ));
-                tx
+                queue
             });
-            match tx.try_send(push) {
+            match queue.push(push) {
                 Ok(()) => return,
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     log::trace!("Net: push queue to {to} full, push dropped");

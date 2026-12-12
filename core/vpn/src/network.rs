@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::rc::Rc;
@@ -16,6 +17,7 @@ use uuid::Uuid;
 use ya_utils_networking::vpn::socket::TCP_CONN_TIMEOUT;
 use ya_utils_networking::vpn::stack::interface::{add_iface_address, add_iface_route, tap_iface};
 
+use crate::budget::{self, SendBudgets, Writer};
 use crate::message::*;
 use crate::Result;
 
@@ -111,6 +113,7 @@ impl VpnSupervisor {
         };
 
         let vpn_net = Network::new(&net_id, net);
+        let budget = budget::from_env();
 
         let actor = self
             .arbiter
@@ -118,7 +121,8 @@ impl VpnSupervisor {
                 let vpn = Vpn::new(
                     node_id,
                     vpn_net,
-                    create_stack_network(node_ip, net_ip, net_gw)?,
+                    create_stack_network(node_ip, net_ip, net_gw, budget)?,
+                    budget,
                 );
                 Ok::<_, Error>(vpn.start())
             })
@@ -219,6 +223,8 @@ pub struct Vpn {
     /// Tells the net that this network's frames come from our smoltcp
     /// stack, which ignores ICMP errors.
     _local_stack: ya_net::vpn::LocalStack,
+    /// What the TCP connections to each peer may keep in their send buffers.
+    budgets: Rc<RefCell<SendBudgets>>,
 }
 
 impl Vpn {
@@ -226,6 +232,7 @@ impl Vpn {
         node_id: NodeId,
         vpn: Network<network::DuoEndpoint<Endpoint>>,
         stack_network: net::Network,
+        budget: usize,
     ) -> Self {
         let _local_stack = ya_net::vpn::local_stack(vpn.id());
         Self {
@@ -235,7 +242,15 @@ impl Vpn {
             connections_tcp: Default::default(),
             connections_raw: Default::default(),
             _local_stack,
+            budgets: Rc::new(RefCell::new(SendBudgets::new(budget))),
         }
+    }
+
+    /// After the stack took incoming frames: their ACKs may have made room
+    /// for writers waiting for their share.
+    fn wake_writers(&self) {
+        let net = &self.stack_network;
+        self.budgets.borrow().wake(|h| net.send_queue(h));
     }
 }
 
@@ -269,7 +284,10 @@ impl Actor for Vpn {
             .into_actor(self)
             .spawn(ctx);
 
-        log::info!("VPN {id} started");
+        log::info!(
+            "VPN {id} started, TCP send budget per peer: {} B",
+            self.budgets.borrow().budget()
+        );
     }
 
     fn stopping(&mut self, _: &mut Self::Context) -> Running {
@@ -454,6 +472,7 @@ impl Handler<ConnectTcp> for Vpn {
                         ingress_tx: tx,
                     },
                 );
+                this.budgets.borrow_mut().add(stack_connection);
 
                 Ok(UserTcpConnection {
                     vpn,
@@ -511,6 +530,9 @@ impl Handler<DisconnectTcp> for Vpn {
 
                 connection.ingress_tx.close_channel();
 
+                self.budgets
+                    .borrow_mut()
+                    .remove(connection.stack_connection);
                 self.stack_network
                     .stack
                     .disconnect(connection.stack_connection.handle);
@@ -567,9 +589,20 @@ impl Handler<Packet> for Vpn {
 
                 ya_packet_trace::packet_trace!("Vpn::Tx::Handler<Packet>::1", { &data_trace });
 
-                let fut = self
-                    .stack_network
-                    .send(pkt.data, connection.stack_connection)
+                let fut = if self.budgets.borrow().is_on() {
+                    future::Either::Left(send_in_budget(
+                        self.stack_network.clone(),
+                        self.budgets.clone(),
+                        pkt.data,
+                        connection.stack_connection,
+                    ))
+                } else {
+                    future::Either::Right(
+                        self.stack_network
+                            .send(pkt.data, connection.stack_connection),
+                    )
+                };
+                let fut = fut
                     .map(move |res| {
                         ya_packet_trace::packet_trace!("Vpn::Tx::Handler<Packet>::2", {
                             &data_trace
@@ -578,7 +611,8 @@ impl Handler<Packet> for Vpn {
                     })
                     .map_err(|e| Error::Other(e.to_string()));
 
-                // Replied to once the data is queued in the stack. The sender
+                // Replied to once the data is queued in the stack (with a
+                // budget: once it is in the socket's send buffer). The sender
                 // (`VpnWebSocket::forward`) waits for the reply before the
                 // next packet, so the data of a connection enters the stack
                 // in order. Spawned without waiting, two sends could start
@@ -616,6 +650,7 @@ impl Handler<RpcEnvelope<VpnPacket>> for Vpn {
     fn handle(&mut self, msg: RpcEnvelope<VpnPacket>, _: &mut Self::Context) -> Self::Result {
         self.stack_network.receive(msg.into_inner().0);
         self.stack_network.poll();
+        self.wake_writers();
         ActorResponse::reply(Ok(()))
     }
 }
@@ -699,6 +734,7 @@ impl Handler<RpcRawCall> for Vpn {
         //Default behavior - forward packet into stack
         self.stack_network.receive(msg.body);
         self.stack_network.poll();
+        self.wake_writers();
 
         ActorResponse::reply(Ok(Vec::new()))
     }
@@ -886,6 +922,44 @@ async fn vpn_egress_handler(rx: EgressReceiver, addr: Addr<Vpn>, vpn_id: String)
     log::warn!("[vpn: {}] egress handler stopped", vpn_id);
 }
 
+/// Puts `data` into the connection's send buffer in pieces that fit its
+/// share of the peer's budget, waiting for room between them. Resolves once
+/// all of it is in the buffer.
+async fn send_in_budget(
+    net: net::Network,
+    budgets: Rc<RefCell<SendBudgets>>,
+    mut data: Vec<u8>,
+    conn: stack::Connection,
+) -> std::result::Result<(), net::Error> {
+    budgets.borrow_mut().set(conn, Writer::Writing);
+    let result = loop {
+        let room = budgets.borrow().allowance(conn, |h| net.send_queue(h));
+        // Not tracked (the connection is gone): the stack decides.
+        let n = room.unwrap_or(data.len()).min(data.len());
+        if n == 0 {
+            let wake = budgets.borrow_mut().set(conn, Writer::Waiting);
+            if let Some(wake) = wake {
+                let _ = tokio::time::timeout(budget::TICK, wake.notified()).await;
+            }
+            budgets.borrow_mut().set(conn, Writer::Writing);
+            continue;
+        }
+        let rest = data.split_off(n);
+        // Unlike `Network::send`, resolves once the piece is in the buffer,
+        // so the next allowance counts it.
+        let poll = net.clone();
+        if let Err(e) = net.stack.send(data, conn, move || poll.poll()).await {
+            break Err(e);
+        }
+        data = rest;
+        if data.is_empty() {
+            break Ok(());
+        }
+    };
+    budgets.borrow_mut().set(conn, Writer::Idle);
+    result
+}
+
 fn net_route(ip: IpAddr) -> Result<Route> {
     Ok(match ip {
         IpAddr::V4(a) => Route::new_ipv4_gateway(a.into()),
@@ -951,12 +1025,25 @@ fn create_ethernet_addr(ip: IpCidr) -> Result<EthernetAddress> {
     }
 }
 
+/// The stack's settings; with a send budget, a TCP connection's send buffer
+/// is as large as the budget, so that one connection alone can use it all.
+fn stack_config(budget: usize) -> StackConfig {
+    let mut config = StackConfig::default();
+    if budget > 0 {
+        if let Err(e) = config.tcp_mem.tx.set_max(budget) {
+            log::warn!("VPN: TCP send buffer of {budget} B not set: {e}");
+        }
+    }
+    config
+}
+
 fn create_stack_network(
     node_ip: IpCidr,
     network_ip: IpCidr,
     network_gateway: IpAddr,
+    budget: usize,
 ) -> Result<net::Network> {
-    let config = Rc::new(StackConfig::default());
+    let config = Rc::new(stack_config(budget));
 
     let ethernet_addr = create_ethernet_addr(node_ip)?;
 
@@ -975,9 +1062,33 @@ fn create_stack_network(
 
 #[cfg(test)]
 mod tests {
-    use crate::network::VpnSupervisor;
+    use crate::budget::SendBudgets;
+    use crate::network::{stack_config, VpnSupervisor};
+    use smoltcp::wire::{IpEndpoint, Ipv4Address};
     use ya_client_model::net::NewNetwork;
     use ya_core_model::NodeId;
+    use ya_utils_networking::vpn::stack::connection::{Connection, ConnectionMeta};
+    use ya_utils_networking::vpn::stack::StackConfig;
+    use ya_utils_networking::vpn::Protocol;
+
+    /// Budget 0: the stack's send buffers as before, and no connection is
+    /// limited (`Handler<Packet>` then takes the path without a budget).
+    #[test]
+    fn budget_off_is_todays_stack() {
+        let tx = |c: StackConfig| format!("{:?}", c.tcp_mem.tx);
+        assert_eq!(tx(stack_config(0)), tx(StackConfig::default()));
+        assert!(tx(stack_config(512 * 1024)).contains("max: 524288"));
+
+        let mut budgets = SendBudgets::new(0);
+        let at = |ip| IpEndpoint::new(Ipv4Address::new(10, 0, 0, ip).into(), 22);
+        let conn = Connection {
+            handle: Default::default(),
+            meta: ConnectionMeta::new(Protocol::Tcp, at(1), at(2)),
+        };
+        budgets.add(conn);
+        assert!(!budgets.is_on());
+        assert_eq!(budgets.allowance(conn, |_| Some(1 << 30)), None);
+    }
 
     #[actix_rt::test]
     async fn create_remove_network() -> anyhow::Result<()> {

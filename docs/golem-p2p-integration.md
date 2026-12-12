@@ -185,6 +185,22 @@ Placeholders that later stages replace:
   `YA_NET_VPN_DATAGRAM_LIMIT` caps the frame size for tests. Counters (sent,
   dropped, stream fallbacks, ICMP, binds) are logged at info level when a
   push stream ends.
+* One TCP send budget per VPN peer, `YA_VPN_PEER_SEND_BUDGET` in bytes,
+  default 512 KiB, `0` for the behaviour before (128 KiB per connection, no
+  limit together). The requestor's TCP stack has no congestion control, and
+  all connections to a peer share the 1024-push queue above, so their send
+  buffers are limited together: with `n` active connections each may hold
+  `max(4 KiB, budget / n)` bytes not sent or not acknowledged; a writer over
+  its share waits for ACKs (`core/vpn/src/budget.rs`). This caps the traffic
+  to one peer at about budget / round-trip time. It needs
+  `Network::send_queue` of `ya-relay-stack`: 0.5.0 plus that one function,
+  from branch `stack-send-queue` of `scx1332/ya-relay`. On two machines
+  (direct path, 35 ms): 1 upload 3.4 -> 12.5 MiB/s, 32 uploads 4.4 -> 13.1
+  (pushes dropped at the queue: 62-72 thousand per run -> 0), 8 uploads
+  15.0 -> 12.6; downloads the same. Not tested on long or relayed paths. Not
+  covered: the provider's side (its queue still drops pushes in parallel
+  downloads). A push queue logs its counters (queued, dropped, sent, lost)
+  at info level when its stream ends, and every 10 s while it drops.
 * `yagna net sockets` is not implemented; `status` reports no rates, sessions
   no age.
 

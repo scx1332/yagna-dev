@@ -1,4 +1,5 @@
 #![allow(clippy::unit_arg)]
+mod budget;
 mod message;
 mod network;
 mod requestor;

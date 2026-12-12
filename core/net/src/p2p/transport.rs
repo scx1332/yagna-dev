@@ -2,6 +2,8 @@
 //! frames. Everything here runs in tasks on the p2p runtime and talks to the
 //! net thread only through channels (see the module docs of `p2p`).
 
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,10 +45,84 @@ const PUSH_IDLE: Duration = Duration::from_secs(60);
 /// One reply chunk of a GSB call, or the call's error.
 pub(super) type Reply = Result<ResponseChunk, Error>;
 
+/// While pushes are dropped or lost, a push stream logs its counters at most
+/// this often.
+const PUSH_LOG_EVERY: Duration = Duration::from_secs(10);
+
 /// A push of the unreliable channel: the `/udp/...` address and the data.
 pub(super) struct Push {
     pub(super) address: String,
     pub(super) data: Vec<u8>,
+}
+
+/// The pushes of one push queue (`from` -> `to`), for the log: one line
+/// when its push stream ends, and one every [`PUSH_LOG_EVERY`] while pushes
+/// are dropped or lost.
+#[derive(Default)]
+pub(super) struct PushCounters {
+    /// Taken into the queue.
+    pub(super) queued: AtomicU64,
+    /// Not taken: the queue was full.
+    pub(super) dropped: AtomicU64,
+    /// Handed to the push stream (written to it, or sent as a datagram).
+    pub(super) sent: AtomicU64,
+    /// Not sent: no stream could be opened, or it broke.
+    pub(super) lost: AtomicU64,
+}
+
+impl PushCounters {
+    fn add(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Pushes dropped or lost so far.
+    fn missing(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed) + self.lost.load(Ordering::Relaxed)
+    }
+}
+
+impl fmt::Display for PushCounters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        write!(
+            f,
+            "{} queued, {} dropped (queue full), {} sent, {} lost",
+            g(&self.queued),
+            g(&self.dropped),
+            g(&self.sent),
+            g(&self.lost)
+        )
+    }
+}
+
+/// The queue of a push stream ([`push_stream`]), with its counters.
+pub(super) struct PushQueue {
+    tx: mpsc::Sender<Push>,
+    counters: Arc<PushCounters>,
+}
+
+impl PushQueue {
+    /// A queue, and the receiver and counters for its push stream.
+    pub(super) fn new() -> (Self, mpsc::Receiver<Push>, Arc<PushCounters>) {
+        let (tx, rx) = mpsc::channel(PUSH_QUEUE);
+        let counters = Arc::new(PushCounters::default());
+        let queue = PushQueue {
+            tx,
+            counters: counters.clone(),
+        };
+        (queue, rx, counters)
+    }
+
+    /// `try_send`, counted.
+    pub(super) fn push(&self, push: Push) -> Result<(), mpsc::error::TrySendError<Push>> {
+        let result = self.tx.try_send(push);
+        match &result {
+            Ok(()) => PushCounters::add(&self.counters.queued),
+            Err(mpsc::error::TrySendError::Full(_)) => PushCounters::add(&self.counters.dropped),
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+        result
+    }
 }
 
 /// What a peer asked for, handed to the net thread. `caller` is the
@@ -189,12 +265,14 @@ async fn exchange(
 /// Unreliable like the channel: a push that cannot be written (no
 /// connection, the stream broke) is dropped and the next one opens a new
 /// stream. Ends when `rx` closes or after [`PUSH_IDLE`] without pushes.
-/// `to_net` takes the ICMP errors for local senders.
+/// `to_net` takes the ICMP errors for local senders. Counts what it sends
+/// and loses in `counters`.
 pub(super) async fn push_stream(
     ep: Endpoint,
     from: NodeId,
     to: NodeId,
     mut rx: mpsc::Receiver<Push>,
+    counters: Arc<PushCounters>,
     dg: Arc<Datagrams>,
     to_net: mpsc::WeakSender<Incoming>,
 ) {
@@ -203,6 +281,13 @@ pub(super) async fn push_stream(
         to,
         dg: dg.clone(),
     });
+    let _pushes_log = PushesOnEnd {
+        from,
+        to,
+        counters: counters.clone(),
+    };
+    // Dropped or lost pushes in the last line, and when it was logged.
+    let (mut logged, mut logged_at) = (0, Instant::now());
     let mut stream: Option<PushStream> = None;
     let mut closing = false;
     loop {
@@ -220,6 +305,7 @@ pub(super) async fn push_stream(
             }
         };
         let Some(mut push) = push else { break };
+        let mut sent = false;
         // A second round if the receiving side of the stream went away.
         for _ in 0..2 {
             if stream.is_none() {
@@ -233,7 +319,10 @@ pub(super) async fn push_stream(
             }
             let s = stream.as_mut().expect("opened above");
             match s.send(from, to, push, &dg, &to_net).await {
-                Ok(()) => break,
+                Ok(()) => {
+                    sent = true;
+                    break;
+                }
                 Err(Unsent::Gone(p)) => {
                     log::debug!("Net: push stream {from} -> {to}: the receiver ended it");
                     stream = None;
@@ -245,6 +334,12 @@ pub(super) async fn push_stream(
                     break;
                 }
             }
+        }
+        PushCounters::add(if sent { &counters.sent } else { &counters.lost });
+        let missing = counters.missing();
+        if missing > logged && logged_at.elapsed() >= PUSH_LOG_EVERY {
+            log::info!("Net: push stream {from} -> {to}: pushes {counters}");
+            (logged, logged_at) = (missing, Instant::now());
         }
     }
     if let Some(mut s) = stream {
@@ -269,6 +364,25 @@ impl Drop for CountersOnEnd {
             self.from,
             self.to,
             self.dg.counters
+        );
+    }
+}
+
+/// Logs a push stream's counters when its task ends, also when the runtime
+/// drops it at shutdown.
+struct PushesOnEnd {
+    from: NodeId,
+    to: NodeId,
+    counters: Arc<PushCounters>,
+}
+
+impl Drop for PushesOnEnd {
+    fn drop(&mut self) {
+        log::info!(
+            "Net: push stream {} -> {} ended. Pushes {}",
+            self.from,
+            self.to,
+            self.counters
         );
     }
 }
@@ -917,7 +1031,16 @@ mod tests {
         let (icmp_tx, icmp_rx) = mpsc::channel(16);
         let dg = Datagrams::new(mode, None);
         let weak = icmp_tx.downgrade();
-        let task = tokio::spawn(push_stream(a.clone(), from, to, rx, dg.clone(), weak));
+        let counters = Default::default();
+        let task = tokio::spawn(push_stream(
+            a.clone(),
+            from,
+            to,
+            rx,
+            counters,
+            dg.clone(),
+            weak,
+        ));
         (tx, dg, (icmp_tx, icmp_rx), task)
     }
 
@@ -951,6 +1074,17 @@ mod tests {
             .iter()
             .map(|c| c.iroh_connection().stats().frame_tx.datagram)
             .sum()
+    }
+
+    /// A full push queue drops what does not fit, and counts it.
+    #[test]
+    fn a_full_push_queue_counts_drops() {
+        let (queue, _rx, counters) = PushQueue::new();
+        for _ in 0..PUSH_QUEUE + 3 {
+            let _ = queue.push(push("/udp/x", vec![0]));
+        }
+        assert_eq!(get(&counters.queued), PUSH_QUEUE as u64);
+        assert_eq!(get(&counters.dropped), 3);
     }
 
     /// Pushes of the unreliable channel arrive complete and in order, on one

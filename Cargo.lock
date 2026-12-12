@@ -12620,7 +12620,7 @@ dependencies = [
 [[package]]
 name = "ya-relay-stack"
 version = "0.5.0"
-source = "git+https://github.com/golemfactory/ya-relay.git?rev=c92a75b0cf062fcc9dbb3ea2a034d913e5fad8e5#c92a75b0cf062fcc9dbb3ea2a034d913e5fad8e5"
+source = "git+https://github.com/scx1332/ya-relay.git?rev=8d27390680c635032c1fda2179ff51b05ae5d794#8d27390680c635032c1fda2179ff51b05ae5d794"
 dependencies = [
  "derive_more 0.99.20",
  "futures 0.3.31",
