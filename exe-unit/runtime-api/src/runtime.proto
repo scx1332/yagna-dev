@@ -128,6 +128,9 @@ message Network {
 enum NetworkInterface {
     VPN = 0;
     INET = 1;
+    // A byte pipe: the runtime connects to a TCP port of the VM from inside
+    // the VM. `CreateNetwork` with no networks returns a Unix socket path.
+    VPN_CONNECT = 2;
 }
 
 message Output {
