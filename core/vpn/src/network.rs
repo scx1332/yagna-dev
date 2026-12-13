@@ -14,7 +14,7 @@ use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpo
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use uuid::Uuid;
 
-use ya_utils_networking::vpn::socket::TCP_CONN_TIMEOUT;
+use ya_utils_networking::vpn::socket::{TCP_ACK_DELAY, TCP_CONN_TIMEOUT};
 use ya_utils_networking::vpn::stack::interface::{add_iface_address, add_iface_route, tap_iface};
 
 use crate::budget::{self, SendBudgets, Writer};
@@ -30,6 +30,10 @@ use ya_utils_networking::vpn::stack::{
     self as net, EgressReceiver, IngressEvent, IngressReceiver, StackConfig,
 };
 use ya_utils_networking::vpn::*;
+
+/// How long a closed TCP connection waits for the VM to close its side too;
+/// then its socket is dropped from the stack.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct VpnSupervisor {
     networks: HashMap<String, Addr<Vpn>>,
@@ -252,6 +256,22 @@ impl Vpn {
         let net = &self.stack_network;
         self.budgets.borrow().wake(|h| net.send_queue(h));
     }
+
+    /// Forgets a TCP connection: its websocket still gets what was sent to it,
+    /// then its stream ends. The future closes the socket ([`close_socket`]),
+    /// then gives the connection's part of the send budget back.
+    fn disconnect_tcp(&mut self, desc: &SocketDesc) -> Option<impl Future<Output = ()>> {
+        let mut connection = self.connections_tcp.remove(desc)?;
+        connection.ingress_tx.close_channel();
+
+        let conn = connection.stack_connection;
+        let net = self.stack_network.clone();
+        let budgets = self.budgets.clone();
+        Some(async move {
+            close_socket(&net, conn, CLOSE_TIMEOUT).await;
+            budgets.borrow_mut().remove(conn);
+        })
+    }
 }
 
 impl Actor for Vpn {
@@ -456,12 +476,11 @@ impl Handler<ConnectTcp> for Vpn {
 
         let network = self.stack_network.clone();
 
-        let fut = async move { network.connect(remote, TCP_CONN_TIMEOUT).await }
+        let fut = async move { connect_socket(&network, remote, TCP_CONN_TIMEOUT.into()).await }
             .into_actor(self)
-            .map(move |result, this, ctx| {
+            .map(move |result, this, _| {
                 let stack_connection = result?;
                 log::info!("VPN {}: connected (tcp) to {:?}", vpn_id, remote);
-                let vpn = ctx.address().recipient();
 
                 let (tx, rx) = mpsc::channel(1);
 
@@ -475,7 +494,6 @@ impl Handler<ConnectTcp> for Vpn {
                 this.budgets.borrow_mut().add(stack_connection);
 
                 Ok(UserTcpConnection {
-                    vpn,
                     rx,
                     stack_connection,
                 })
@@ -519,24 +537,15 @@ impl Handler<ConnectRaw> for Vpn {
 impl Handler<DisconnectTcp> for Vpn {
     type Result = <DisconnectTcp as Message>::Result;
 
-    fn handle(&mut self, msg: DisconnectTcp, _: &mut Self::Context) -> Self::Result {
-        match self.connections_tcp.remove(&msg.desc) {
-            Some(mut connection) => {
+    fn handle(&mut self, msg: DisconnectTcp, ctx: &mut Self::Context) -> Self::Result {
+        match self.disconnect_tcp(&msg.desc) {
+            Some(closed) => {
                 log::info!(
                     "Dropping connection to {:?}: {:?}",
                     msg.desc.remote,
                     msg.reason
                 );
-
-                connection.ingress_tx.close_channel();
-
-                self.budgets
-                    .borrow_mut()
-                    .remove(connection.stack_connection);
-                self.stack_network
-                    .stack
-                    .disconnect(connection.stack_connection.handle);
-
+                ctx.spawn(closed.into_actor(self));
                 Ok(())
             }
             None => Err(Error::ConnectionError(format!(
@@ -589,33 +598,23 @@ impl Handler<Packet> for Vpn {
 
                 ya_packet_trace::packet_trace!("Vpn::Tx::Handler<Packet>::1", { &data_trace });
 
-                let fut = if self.budgets.borrow().is_on() {
-                    future::Either::Left(send_in_budget(
-                        self.stack_network.clone(),
-                        self.budgets.clone(),
-                        pkt.data,
-                        connection.stack_connection,
-                    ))
-                } else {
-                    future::Either::Right(
-                        self.stack_network
-                            .send(pkt.data, connection.stack_connection),
-                    )
-                };
-                let fut = fut
-                    .map(move |res| {
-                        ya_packet_trace::packet_trace!("Vpn::Tx::Handler<Packet>::2", {
-                            &data_trace
-                        });
-                        res
-                    })
-                    .map_err(|e| Error::Other(e.to_string()));
+                let fut = send_in_budget(
+                    self.stack_network.clone(),
+                    self.budgets.clone(),
+                    pkt.data,
+                    connection.stack_connection,
+                )
+                .map(move |res| {
+                    ya_packet_trace::packet_trace!("Vpn::Tx::Handler<Packet>::2", { &data_trace });
+                    res
+                })
+                .map_err(|e| Error::Other(e.to_string()));
 
-                // Replied to once the data is queued in the stack (with a
-                // budget: once it is in the socket's send buffer). The sender
-                // (`VpnWebSocket::forward`) waits for the reply before the
-                // next packet, so the data of a connection enters the stack
-                // in order. Spawned without waiting, two sends could start
+                // Replied to once the data is in the socket's send buffer.
+                // The sender (`VpnWebSocket::forward`) waits for the reply
+                // before the next packet, so the data of a connection enters
+                // the stack in order, and before the FIN of a close that
+                // follows. Spawned without waiting, two sends could start
                 // in either order (the actor polls its futures out of
                 // spawn order) and corrupt the byte stream.
                 ActorResponse::r#async(fut.into_actor(self).map(move |result, this, ctx| {
@@ -845,7 +844,35 @@ impl Handler<Shutdown> for Vpn {
     type Result = <Shutdown as Message>::Result;
 
     fn handle(&mut self, _: Shutdown, ctx: &mut Self::Context) -> Self::Result {
-        ctx.stop();
+        // The TCP connections are closed as when their websockets end, but
+        // the ones a VM has not closed in time are reset (`disconnect_all`):
+        // with the VPN gone, a reset in answer to the VM's next segment would
+        // not reach it. The actor stops a second after that: until then
+        // frames still go out, the resets too.
+        let mut remotes = BTreeSet::new();
+        for (_, mut connection) in self.connections_tcp.drain() {
+            connection.ingress_tx.close_channel();
+            remotes.insert(connection.stack_connection.meta.remote.addr);
+        }
+        if !remotes.is_empty() {
+            log::info!("VPN {}: closing its TCP connections", self.vpn.id());
+        }
+        let closed: Vec<_> = remotes
+            .into_iter()
+            .map(|ip| {
+                let net = self.stack_network.clone();
+                async move {
+                    net.disconnect_all(ip.as_bytes().into(), CLOSE_TIMEOUT)
+                        .await
+                }
+            })
+            .collect();
+        future::join_all(closed)
+            .into_actor(self)
+            .map(|_, _, ctx| {
+                ctx.run_later(Duration::from_secs(1), |_, ctx| ctx.stop());
+            })
+            .spawn(ctx);
         Ok(())
     }
 }
@@ -924,7 +951,7 @@ async fn vpn_egress_handler(rx: EgressReceiver, addr: Addr<Vpn>, vpn_id: String)
 
 /// Puts `data` into the connection's send buffer in pieces that fit its
 /// share of the peer's budget, waiting for room between them. Resolves once
-/// all of it is in the buffer.
+/// all of it is in the buffer; fails once the connection is closed.
 async fn send_in_budget(
     net: net::Network,
     budgets: Rc<RefCell<SendBudgets>>,
@@ -933,8 +960,11 @@ async fn send_in_budget(
 ) -> std::result::Result<(), net::Error> {
     budgets.borrow_mut().set(conn, Writer::Writing);
     let result = loop {
+        if !has_socket(&net, conn) {
+            break Err(net::Error::SocketClosed);
+        }
         let room = budgets.borrow().allowance(conn, |h| net.send_queue(h));
-        // Not tracked (the connection is gone): the stack decides.
+        // Not tracked (no budget, or the connection is closed): no limit.
         let n = room.unwrap_or(data.len()).min(data.len());
         if n == 0 {
             let wake = budgets.borrow_mut().set(conn, Writer::Waiting);
@@ -958,6 +988,75 @@ async fn send_in_budget(
     };
     budgets.borrow_mut().set(conn, Writer::Idle);
     result
+}
+
+/// Connects a socket to `remote`. It is in the connection maps from the
+/// start, so the stack removes it with its port if the VM resets it; one not
+/// connected in `timeout` is dropped.
+async fn connect_socket(
+    net: &net::Network,
+    remote: IpEndpoint,
+    timeout: Duration,
+) -> std::result::Result<stack::Connection, net::Error> {
+    let connect = net.stack.connect(remote)?;
+    let conn = connect.connection;
+    net.connections.borrow_mut().insert(conn.meta, conn);
+    net.handles.borrow_mut().insert(conn.handle, conn.meta);
+    net.poll();
+    let result = match tokio::time::timeout(timeout, connect).await {
+        Ok(result) => result,
+        Err(_) => Err(net::Error::ConnectionTimeout),
+    };
+    if result.is_err() {
+        drop_socket(net, conn);
+    }
+    result
+}
+
+/// Whether the connection's socket is still in the stack. The handle of a
+/// removed socket may be another connection's by now.
+fn has_socket(net: &net::Network, conn: stack::Connection) -> bool {
+    net.handles().get(&conn.handle) == Some(&conn.meta)
+}
+
+/// Closes a connection's socket: its FIN follows the data still in the send
+/// buffer. Resolves once the VM has closed its side too, or after `timeout`;
+/// the socket is dropped from the stack then, without a TIME-WAIT: the stack
+/// answers the VM's next segment for it (a FIN sent again, or data of a VM
+/// that has not closed) with a reset.
+async fn close_socket(net: &net::Network, conn: stack::Connection, timeout: Duration) {
+    if !has_socket(net, conn) {
+        return;
+    }
+    let closed = net.stack.disconnect(conn.handle);
+    net.poll();
+    if tokio::time::timeout(timeout, closed).await.is_ok() {
+        // A FIN that came with data is ACKed after the ACK delay: the ACK
+        // goes out before the socket does.
+        if let Some(delay) = *TCP_ACK_DELAY {
+            tokio::time::sleep(delay.into()).await;
+        }
+        net.poll();
+    } else {
+        log::info!(
+            "TCP connection {} not closed by the VM in {timeout:?}: dropped",
+            conn.meta
+        );
+    }
+    drop_socket(net, conn);
+}
+
+/// Removes a connection's socket from the stack and frees its port.
+fn drop_socket(net: &net::Network, conn: stack::Connection) {
+    if !has_socket(net, conn) {
+        return;
+    }
+    // `unbind` is for listening sockets: it leaves the connection maps.
+    if let Err(e) = net.unbind(Protocol::Tcp, conn.meta.local) {
+        log::warn!("TCP connection {}: socket not dropped: {e}", conn.meta);
+    }
+    net.handles.borrow_mut().remove(&conn.handle);
+    net.connections.borrow_mut().remove(&conn.meta);
 }
 
 fn net_route(ip: IpAddr) -> Result<Route> {
@@ -1062,17 +1161,21 @@ fn create_stack_network(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::convert::TryFrom;
+    use std::time::Instant;
+
+    use super::*;
     use crate::budget::SendBudgets;
-    use crate::network::{stack_config, VpnSupervisor};
-    use smoltcp::wire::{IpEndpoint, Ipv4Address};
+    use smoltcp::socket::TcpState;
+    use smoltcp::wire::Ipv4Address;
     use ya_client_model::net::NewNetwork;
     use ya_core_model::NodeId;
     use ya_utils_networking::vpn::stack::connection::{Connection, ConnectionMeta};
-    use ya_utils_networking::vpn::stack::StackConfig;
-    use ya_utils_networking::vpn::Protocol;
+    use ya_utils_networking::vpn::stack::{SocketState, StackConfig};
 
     /// Budget 0: the stack's send buffers as before, and no connection is
-    /// limited (`Handler<Packet>` then takes the path without a budget).
+    /// limited (`send_in_budget` puts all data in the buffer at once).
     #[test]
     fn budget_off_is_todays_stack() {
         let tx = |c: StackConfig| format!("{:?}", c.tcp_mem.tx);
@@ -1152,5 +1255,276 @@ mod tests {
         assert!(supervisor.get_network(&node_id, &network1.id).is_err());
         assert!(supervisor.get_network(&node_id, &network2.id).is_ok());
         Ok(())
+    }
+
+    const PORT: u16 = 7001;
+
+    /// The frames between two stacks: once `cut` is set, they are lost both
+    /// ways; `resets` counts the TCP resets among them.
+    #[derive(Clone, Default)]
+    struct Wire {
+        cut: Rc<Cell<bool>>,
+        resets: Rc<Cell<usize>>,
+    }
+
+    fn is_reset(frame: &[u8]) -> bool {
+        use smoltcp::wire::{EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, TcpPacket};
+        let eth = match EthernetFrame::new_checked(frame) {
+            Ok(eth) if eth.ethertype() == EthernetProtocol::Ipv4 => eth,
+            _ => return false,
+        };
+        match Ipv4Packet::new_checked(eth.payload()) {
+            Ok(ip) if ip.protocol() == IpProtocol::Tcp => {
+                TcpPacket::new_checked(ip.payload()).is_ok_and(|tcp| tcp.rst())
+            }
+            _ => false,
+        }
+    }
+
+    /// Two stacks on 10.0.0.0/24 that get each other's frames: the
+    /// requestor's (.1, with the default send budget) and a VM's (.2).
+    fn wired_stacks() -> (net::Network, net::Network, Wire) {
+        let net_ip = IpCidr::new(Ipv4Address::new(10, 0, 0, 0).into(), 24);
+        let node = |ip| IpCidr::new(Ipv4Address::new(10, 0, 0, ip).into(), 24);
+        let gw = IpAddr::from([10, 0, 0, 1]);
+        let req = create_stack_network(node(1), net_ip, gw, budget::DEFAULT_BUDGET).unwrap();
+        let vm = create_stack_network(node(2), net_ip, gw, 0).unwrap();
+        let wire = Wire::default();
+        for (from, to) in [(&req, &vm), (&vm, &req)] {
+            from.spawn_local();
+            let (to, wire) = (to.clone(), wire.clone());
+            let frames = UnboundedReceiverStream::new(from.egress_receiver().unwrap());
+            tokio::task::spawn_local(frames.for_each(move |frame| {
+                let frame = frame.payload.into_vec();
+                if is_reset(&frame) {
+                    wire.resets.set(wire.resets.get() + 1);
+                }
+                if !wire.cut.get() {
+                    to.receive(frame);
+                    to.poll();
+                }
+                future::ready(())
+            }));
+        }
+        (req, vm, wire)
+    }
+
+    /// An application in the VM listening on `PORT`: what it received, its
+    /// connection, and whether that has closed. With `on_eof` it closes its
+    /// side once the requestor has closed its own, sending that data with
+    /// its FIN.
+    #[derive(Clone, Default)]
+    struct VmApp {
+        data: Rc<RefCell<Vec<u8>>>,
+        conn: Rc<Cell<Option<Connection>>>,
+        closed: Rc<Cell<bool>>,
+    }
+
+    impl VmApp {
+        fn start(vm: &net::Network, on_eof: Option<&'static [u8]>) -> Self {
+            vm.bind(Protocol::Tcp, (Ipv4Address::new(10, 0, 0, 2), PORT))
+                .unwrap();
+            let app = VmApp::default();
+            let (this, stack) = (app.clone(), vm.clone());
+            let events = UnboundedReceiverStream::new(vm.ingress_receiver().unwrap());
+            tokio::task::spawn_local(events.for_each(move |event| {
+                match event {
+                    IngressEvent::InboundConnection { desc } => {
+                        let meta = ConnectionMeta::try_from(desc).unwrap();
+                        this.conn.set(stack.connections().get(&meta).copied());
+                    }
+                    IngressEvent::Packet { payload, .. } => this.data.borrow_mut().extend(payload),
+                    IngressEvent::Disconnected { .. } => this.closed.set(true),
+                }
+                future::ready(())
+            }));
+            if let Some(last) = on_eof {
+                let (vm, this) = (vm.clone(), app.clone());
+                tokio::task::spawn_local(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        for (handle, _, state) in vm.sockets_meta() {
+                            if let SocketState::Tcp {
+                                state: TcpState::CloseWait,
+                                ..
+                            } = state
+                            {
+                                // The data and the FIN in one segment: no poll in between.
+                                if let Some(conn) = this.conn.get().filter(|_| !last.is_empty()) {
+                                    vm.stack.send(last.to_vec(), conn, || {}).await.unwrap();
+                                }
+                                vm.stack.disconnect(handle);
+                                vm.poll();
+                            }
+                        }
+                    }
+                });
+            }
+            app
+        }
+
+        async fn wait(&self, what: &str, f: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !f(self) {
+                assert!(Instant::now() < deadline, "{}: not within 10 s", what);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// A close right after the data: all of it reaches the VM, the FIN after
+    /// it; once the VM has closed too, the close ends and the socket is gone,
+    /// with no reset either way.
+    #[actix_rt::test]
+    async fn close_after_data() {
+        close_after_data_vm_sends(b"").await;
+    }
+
+    /// As `close_after_data`, the VM's FIN with data (its ACK is delayed).
+    #[actix_rt::test]
+    async fn close_after_data_vm_answers() {
+        close_after_data_vm_sends(b"bye").await;
+    }
+
+    async fn close_after_data_vm_sends(last: &'static [u8]) {
+        let (req, vm, wire) = wired_stacks();
+        let app = VmApp::start(&vm, Some(last));
+        let conn = req
+            .connect(
+                (Ipv4Address::new(10, 0, 0, 2), PORT),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let budgets = Rc::new(RefCell::new(SendBudgets::new(budget::DEFAULT_BUDGET)));
+        budgets.borrow_mut().add(conn);
+
+        // More than the budget: the writer waits for ACKs on the way.
+        let data = pattern(3 * budget::DEFAULT_BUDGET);
+        send_in_budget(req.clone(), budgets.clone(), data.clone(), conn)
+            .await
+            .unwrap();
+        let t0 = Instant::now();
+        close_socket(&req, conn, Duration::from_secs(5)).await;
+        assert!(t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
+        assert!(!has_socket(&req, conn));
+        assert_eq!(req.sockets().len(), 0);
+        assert!(req.connections().is_empty());
+
+        // The VM's socket leaves LAST-ACK with the ACK of its FIN: only the
+        // listener is left.
+        app.wait("VM closed", |a| a.closed.get()).await;
+        assert!(*app.data.borrow() == data);
+        assert_eq!(vm.sockets().len(), 1);
+        assert_eq!(wire.resets.get(), 0);
+    }
+
+    /// The VM does not close its side: after the timeout the socket is
+    /// dropped, a writer ends, and the VM's next segment gets a reset.
+    #[actix_rt::test]
+    async fn close_drops_socket_the_vm_keeps_open() {
+        let (req, vm, wire) = wired_stacks();
+        let app = VmApp::start(&vm, None);
+        let conn = req
+            .connect(
+                (Ipv4Address::new(10, 0, 0, 2), PORT),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let budgets = Rc::new(RefCell::new(SendBudgets::new(budget::DEFAULT_BUDGET)));
+        budgets.borrow_mut().add(conn);
+
+        let data = pattern(100_000);
+        send_in_budget(req.clone(), budgets.clone(), data.clone(), conn)
+            .await
+            .unwrap();
+        let t0 = Instant::now();
+        close_socket(&req, conn, Duration::from_millis(500)).await;
+        assert!(t0.elapsed() >= Duration::from_millis(500));
+        assert!(*app.data.borrow() == data);
+        assert!(!has_socket(&req, conn));
+        assert_eq!(req.sockets().len(), 0);
+        assert!(req.connections().is_empty());
+        assert!(send_in_budget(req.clone(), budgets.clone(), data, conn)
+            .await
+            .is_err());
+
+        assert!(!app.closed.get());
+        let vm_conn = app.conn.get().unwrap();
+        vm.send(b"late".to_vec(), vm_conn).await.unwrap();
+        app.wait("VM reset", |a| a.closed.get()).await;
+        assert!(wire.resets.get() > 0);
+    }
+
+    /// A writer waiting for room in its share ends once its connection is
+    /// closed and dropped (no ACKs come: the VM is cut off).
+    #[actix_rt::test]
+    async fn close_ends_a_waiting_writer() {
+        let (req, vm, wire) = wired_stacks();
+        let _app = VmApp::start(&vm, None);
+        let conn = req
+            .connect(
+                (Ipv4Address::new(10, 0, 0, 2), PORT),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let budgets = Rc::new(RefCell::new(SendBudgets::new(budget::DEFAULT_BUDGET)));
+        budgets.borrow_mut().add(conn);
+
+        wire.cut.set(true);
+        let data = pattern(2 * budget::DEFAULT_BUDGET);
+        let mut writer =
+            tokio::task::spawn_local(send_in_budget(req.clone(), budgets.clone(), data, conn));
+        let waiting = tokio::time::timeout(Duration::from_millis(600), &mut writer).await;
+        assert!(waiting.is_err(), "the writer did not wait");
+
+        // What `Vpn::disconnect_tcp`'s future does.
+        close_socket(&req, conn, Duration::from_millis(300)).await;
+        budgets.borrow_mut().remove(conn);
+        let ended = tokio::time::timeout(Duration::from_secs(1), writer).await;
+        assert!(ended.expect("the writer still waits").unwrap().is_err());
+        assert_eq!(req.sockets().len(), 0);
+    }
+
+    /// A connect not answered in time: its socket is dropped.
+    #[actix_rt::test]
+    async fn connect_timeout_drops_socket() {
+        let (req, vm, wire) = wired_stacks();
+        let _app = VmApp::start(&vm, None);
+        wire.cut.set(true);
+        let remote = IpEndpoint::new(Ipv4Address::new(10, 0, 0, 2).into(), PORT);
+        let result = connect_socket(&req, remote, Duration::from_millis(300)).await;
+        assert!(
+            matches!(result, Err(net::Error::ConnectionTimeout)),
+            "{:?}",
+            result
+        );
+        assert_eq!(req.sockets().len(), 0);
+        assert!(req.connections().is_empty());
+        assert!(req.handles().is_empty());
+    }
+
+    /// A connect the VM refuses (nothing listens): the stack removes the
+    /// socket.
+    #[actix_rt::test]
+    async fn connect_refused() {
+        let (req, _vm, wire) = wired_stacks();
+        let remote = IpEndpoint::new(Ipv4Address::new(10, 0, 0, 2).into(), PORT);
+        let result = connect_socket(&req, remote, Duration::from_secs(5)).await;
+        assert!(
+            matches!(result, Err(net::Error::SocketClosed)),
+            "{:?}",
+            result
+        );
+        assert!(wire.resets.get() > 0);
+        assert_eq!(req.sockets().len(), 0);
+        assert!(req.connections().is_empty());
+        assert!(req.handles().is_empty());
     }
 }

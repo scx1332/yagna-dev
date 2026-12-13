@@ -201,6 +201,10 @@ Placeholders that later stages replace:
   covered: the provider's side (its queue still drops pushes in parallel
   downloads). A push queue logs its counters (queued, dropped, sent, lost)
   at info level when its stream ends, and every 10 s while it drops.
+* A requestor's TCP connection is closed in the VM when its websocket ends:
+  FIN after the data sent; its socket is dropped once the VM has closed its
+  side too (no TIME-WAIT), or after 10 s if it has not. A connect that times
+  out drops its socket too.
 * `yagna net sockets` is not implemented; `status` reports no rates, sessions
   no age.
 

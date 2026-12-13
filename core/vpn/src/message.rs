@@ -1,5 +1,5 @@
 use crate::Result;
-use actix::{Message, Recipient};
+use actix::Message;
 use futures::channel::mpsc;
 use std::net::IpAddr;
 use ya_client_model::net::*;
@@ -86,7 +86,6 @@ pub struct Shutdown;
 
 #[derive(Debug)]
 pub struct UserTcpConnection {
-    pub vpn: Recipient<Packet>,
     pub rx: mpsc::Receiver<Vec<u8>>,
     pub stack_connection: Connection,
 }

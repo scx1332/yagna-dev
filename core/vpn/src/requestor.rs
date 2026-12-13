@@ -225,7 +225,7 @@ async fn connect_tcp(
         })
         .await??;
     Ok(ws::start(
-        VpnWebSocket::new(path.net_id, conn),
+        VpnWebSocket::new(path.net_id, vpn, conn),
         &req,
         stream,
     )?)
@@ -234,17 +234,17 @@ async fn connect_tcp(
 pub struct VpnWebSocket {
     network_id: String,
     heartbeat: Instant,
-    vpn: Recipient<Packet>,
+    vpn: Addr<Vpn>,
     vpn_rx: Option<mpsc::Receiver<Vec<u8>>>,
     meta: ConnectionMeta,
 }
 
 impl VpnWebSocket {
-    pub fn new(network_id: String, conn: UserTcpConnection) -> Self {
+    pub fn new(network_id: String, vpn: Addr<Vpn>, conn: UserTcpConnection) -> Self {
         VpnWebSocket {
             network_id,
             heartbeat: Instant::now(),
-            vpn: conn.vpn,
+            vpn,
             vpn_rx: Some(conn.rx),
             meta: conn.stack_connection.meta,
         }
@@ -300,6 +300,12 @@ impl Actor for VpnWebSocket {
 
     fn stopped(&mut self, _: &mut Self::Context) {
         log::info!("VPN WebSocket: VPN {} connection stopped", self.network_id);
+        // Each packet waits for its reply, so what the client sent before a
+        // Close is in the stack already: the FIN follows it.
+        self.vpn.do_send(DisconnectTcp {
+            desc: self.meta.into(),
+            reason: DisconnectReason::SinkClosed,
+        });
     }
 }
 
