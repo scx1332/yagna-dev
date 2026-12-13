@@ -57,7 +57,7 @@ the alternative last hop with a TCP stack in the exe-unit.
 
 | Repository | Branch | Commit | Content |
 |---|---|---|---|
-| `scx1332/yagna-dev` | `experimental/vpn-tcp-proxy` | `066641da` | `core/vpn/src/tcp_proxy.rs` (requestor), `exe-unit/src/network/tcp_proxy.rs` and `vm_connect.rs` (provider), messages in `core/model/src/activity.rs`, `VPN_CONNECT` in the runtime API; 4,675 lines added in 17 files, design document included |
+| `scx1332/yagna-dev` | `experimental/vpn-tcp-proxy` | `ae5d7286` | `core/vpn/src/tcp_proxy.rs` (requestor), `exe-unit/src/network/tcp_proxy.rs` and `vm_connect.rs` (provider), messages in `core/model/src/activity.rs`, `VPN_CONNECT` in the runtime API; 4,675 lines added in 17 files, design document included |
 | `scx1332/ya-runtime-vm` | `experimental/vpn-connect` | `7194f8a` | `crates/runtime/src/vpn_connect.rs` (relay), `crates/guest-agent/src/linux/proxy.rs` (connect-and-pipe), private socket directory, smoke test; 2,181 lines added in 16 files |
 | `scx1332/ya-runtime-vm` | `experimental/vpn-connect-openvmm-fork` | `1b035ed` | Unfinished, one commit on top of the branch above: OpenVMM from the fork and close on abort (section 6, item 1). It builds and its unit tests pass; it was not run with a VM |
 | `scx1332/openvmm` | `v0.4.0-golem` | `f585612` | OpenVMM 0.4.0 plus one fix in `virtio_vsock` (section 6, item 1) |
