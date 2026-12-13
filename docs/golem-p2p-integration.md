@@ -316,6 +316,10 @@ both sides; with `off` nothing changes. Design: `docs/vpn-tcp-proxy-design.md`
 * A short connection takes one round trip more than over frames (open,
   echo and close: 112 ms against 73 ms at 36 ms path delay): the client's
   `Close` is answered once the VM's side has confirmed it.
+* An abort reaches the target in the VM as a reset once the guest agent
+  reads its side again. A target that has stopped reading keeps its
+  connection, and one of the VM's 64 slots, until it reads or closes; if
+  it also keeps sending, the runtime reads and drops that data meanwhile.
 * On the provider the runtime keeps a VM's sockets, the `VPN_CONNECT`
   socket included, in a directory of mode 0700 (`ya-vm-<random>` in the
   temp dir), removed when the VM stops.
