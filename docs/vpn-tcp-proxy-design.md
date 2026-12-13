@@ -65,10 +65,9 @@ Path abbreviations: `vpn/` = `yagna-dev/core/vpn/src/`,
   flags of section 8 cannot carry the abort without patching OpenVMM. Guest
   to host stays raw. The agent's listen backlog is its 64 slots, so a burst
   of opens is queued, not refused by the vsock layer.
-* **Bus link on the provider.** Over a TCP `GSB_URL` (the default) the bus
-  has no `TCP_NODELAY`; a write's answer and the VM's reply after it then
-  wait for a delayed ACK, about 40 ms per request/response. The fix is in
-  `ya-service-bus`; see `docs/golem-p2p-integration.md`.
+* **Bus link on the provider.** The bus sets `TCP_NODELAY` on a TCP
+  `GSB_URL` (the default); without it each request/response waited about
+  40 ms for a delayed ACK.
 
 ---
 

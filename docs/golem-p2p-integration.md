@@ -308,14 +308,17 @@ both sides; with `off` nothing changes. Design: `docs/vpn-tcp-proxy-design.md`
 * `auto` cannot tell a provider without the proxy from one that is not
   reached (a bus error on `/from` is lost on the way), so a provider that
   is not reached also uses frames for 10 minutes; `on` answers 502 there.
-* The provider's bus link to the exe-unit is TCP by default, and
-  `ya-service-bus` does not set `TCP_NODELAY` on it (neither on connect nor
-  in the router). A write's answer followed by the VM's reply then waits
-  for a delayed ACK: about 40 ms per request/response (measured on one
-  host: 43 ms p50 over TCP, 0.27 ms with `TCP_NODELAY` or a Unix socket
-  `GSB_URL`). Frames do not send that pair and are not affected. The fix
-  belongs in `ya-service-bus` (`set_nodelay(true)` in `tcp()` and in the
-  router's `bind_tcp`); until then a provider can use a `unix:` `GSB_URL`.
+* The provider's bus link to the exe-unit is TCP by default. The bus sets
+  `TCP_NODELAY`; without it a write's answer followed by the VM's reply
+  waited for a delayed ACK, about 40 ms per request/response. Measured on
+  two machines: request/response 36.3 ms p50 over TCP against 36.0 ms over
+  a Unix socket `GSB_URL` at equal path delay.
+* A short connection takes one round trip more than over frames (open,
+  echo and close: 112 ms against 73 ms at 36 ms path delay): the client's
+  `Close` is answered once the VM's side has confirmed it.
+* On the provider the runtime keeps a VM's sockets, the `VPN_CONNECT`
+  socket included, in a directory of mode 0700 (`ya-vm-<random>` in the
+  temp dir), removed when the VM stops.
 
 ## Changes needed in golem-p2p
 

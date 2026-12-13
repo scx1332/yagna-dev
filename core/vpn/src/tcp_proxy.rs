@@ -995,14 +995,17 @@ mod tests {
         }
     }
 
-    /// One GSB router for the tests of this process, on a socket of its
+    /// One GSB router for the tests of this process, on a port of its
     /// own: no call reaches a yagna that runs on this host.
     fn gsb_router() {
         static ROUTER: std::sync::Once = std::sync::Once::new();
         ROUTER.call_once(|| {
-            let path =
-                std::env::temp_dir().join(format!("vpn-tcp-proxy-{}.sock", std::process::id()));
-            let url = url::Url::parse(&format!("unix:{}", path.display())).unwrap();
+            // A free TCP port: a Unix socket's file would stay behind.
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|socket| socket.local_addr())
+                .unwrap()
+                .port();
+            let url = url::Url::parse(&format!("tcp://127.0.0.1:{port}")).unwrap();
             std::env::set_var("GSB_URL", url.as_str());
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
