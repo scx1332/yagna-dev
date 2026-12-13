@@ -269,6 +269,9 @@ Not tested: payments, a provider running tasks, VPN, goth.
 
 ## Experimental: VPN TCP proxy
 
+Archived on 2026-12-13, see `docs/vpn-tcp-proxy-proposal.md` on branch
+`golem-p2p`. The text below describes this branch as it was left.
+
 `YA_VPN_TCP_PROXY` turns it on. It is experimental and `off` by default on
 both sides; with `off` nothing changes. Design: `docs/vpn-tcp-proxy-design.md`
 (stages 1 to 3, with last hop (a) only).

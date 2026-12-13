@@ -1,5 +1,12 @@
 # Requestor→VM TCP without ya-smoltcp: a reliable stream to the provider
 
+**Archived on 2026-12-13.** The work on this branch stopped: it makes the
+scope of the project too large for now. The branch is kept so it can be
+resumed and is not maintained in the meantime. The summary of what was
+built, measured and left open is `docs/vpn-tcp-proxy-proposal.md` on branch
+`golem-p2p`; the runtime side is on branch `experimental/vpn-connect` of
+`scx1332/ya-runtime-vm`.
+
 Design for yagna `golem-p2p` branch. Written 2026-12-11. Nothing here is
 implemented.
 
