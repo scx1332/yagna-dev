@@ -43,6 +43,33 @@ Path abbreviations: `vpn/` = `yagna-dev/core/vpn/src/`,
 * **R3. Security bounds of 3.4 are required from the first stage**, not
   added later.
 
+## As built (stages 1 to 3, last hop (a)), where it differs from the text
+
+* **Upload pipelining.** Up to 4 writes of a connection with 2 MiB of data
+  in all are on their way at once (`VpnTcpWrite::MAX_IN_FLIGHT`,
+  `MAX_IN_FLIGHT_DATA`, protocol version 2), not one; the exe-unit puts them
+  in order by `offset`. 6.2's upstream figures double.
+* **Limits are fixed in code**, not configurable: 32 connections and
+  10 opens/s per exe-unit, connect timeout ≤ 30 s. The open burst is 32, not
+  20: a client that opens its 32 connections at once gets them all. There is no
+  per (requestor, provider) limit on the requestor: each connection takes up
+  to 5 of the 256 QUIC streams of the peer connection (1 event stream and
+  4 writes), so one exe-unit's 32 take up to 160.
+* **A client that goes away after its `Close`** is not an abort: its bytes
+  and the FIN still go to the VM (10 s at most); data from the VM after that
+  resets the connection, as a closed TCP socket would. Without a `Close` it
+  is an abort, as in 6.1.
+* **Runtime relay to the agent.** Host to guest the bytes go in chunks with
+  an explicit FIN chunk; the vsock ending before it is the abort. OpenVMM's
+  host-close path reports a close as a half-close first, so the SHUTDOWN
+  flags of section 8 cannot carry the abort without patching OpenVMM. Guest
+  to host stays raw. The agent's listen backlog is its 64 slots, so a burst
+  of opens is queued, not refused by the vsock layer.
+* **Bus link on the provider.** Over a TCP `GSB_URL` (the default) the bus
+  has no `TCP_NODELAY`; a write's answer and the VM's reply after it then
+  wait for a delayed ACK, about 40 ms per request/response. The fix is in
+  `ya-service-bus`; see `docs/golem-p2p-integration.md`.
+
 ---
 
 ## 1. Recommendation

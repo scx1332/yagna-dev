@@ -16,9 +16,13 @@
 //! on their way at once ([`VpnTcpWrite::MAX_IN_FLIGHT`],
 //! [`VpnTcpWrite::MAX_IN_FLIGHT_DATA`]), so that a write does not wait a
 //! round trip for the one before. Each carries its `offset`; the exe-unit
-//! puts them in order. `YA_VPN_TCP_PROXY_WRITES` (1 to 4) and
-//! `YA_VPN_TCP_PROXY_WINDOW` (bytes, up to 2 MiB) lower the limits, for
-//! measurements: `1` and `1048576` are how version 1 sent.
+//! puts them in order.
+//!
+//! Closing: the client's `Close` is the FIN toward the VM, after all bytes
+//! before it. A client that goes away after its `Close` still gets its bytes
+//! and the FIN delivered (within 10 s); data from the VM after that resets
+//! the connection, as a closed TCP socket would. A client that goes away
+//! without a `Close`, or stays silent, resets it at once.
 //!
 //! Memory per connection is bounded both ways: at most 2 MiB of client
 //! bytes not yet taken by the exe-unit (read here, or in writes on their
@@ -63,13 +67,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long `auto` keeps using frames for a provider without the proxy.
 const NOT_OFFERED_FOR: Duration = Duration::from_secs(600);
-const WRITES_ENV: &str = "YA_VPN_TCP_PROXY_WRITES";
-const WINDOW_ENV: &str = "YA_VPN_TCP_PROXY_WINDOW";
 /// Encoded frames waiting for the client, besides the one being built.
 const OUT_FRAMES: usize = 2;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
-/// For the client's answer to our `Close`, and for the last frames to go out.
+/// For the client's answer to our `Close`, for the last frames to go out,
+/// and for the bytes of a client that went away after its `Close`.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,42 +90,6 @@ pub(crate) fn mode() -> Mode {
         Ok(other) => {
             log::warn!("[tcp-proxy] {MODE_ENV}={other}: not `off`, `auto` or `on`, taken as `off`");
             Mode::Off
-        }
-    }
-}
-
-/// Upload limits of a connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Upload {
-    /// Writes on their way at once.
-    writes: usize,
-    /// Client bytes not yet taken by the exe-unit: read and not sent yet,
-    /// or in writes on their way.
-    window: usize,
-}
-
-impl Upload {
-    const MAX: Upload = Upload {
-        writes: VpnTcpWrite::MAX_IN_FLIGHT,
-        window: VpnTcpWrite::MAX_IN_FLIGHT_DATA,
-    };
-
-    /// [`Upload::MAX`], or lower as `YA_VPN_TCP_PROXY_WRITES` and
-    /// `YA_VPN_TCP_PROXY_WINDOW` say.
-    fn from_env() -> Self {
-        let get = |name: &str, max: usize| match std::env::var(name) {
-            Err(_) => max,
-            Ok(v) => match v.parse::<usize>() {
-                Ok(n) if n > 0 => n.min(max),
-                _ => {
-                    log::warn!("[tcp-proxy] {name}={v}: not a positive number, taken as {max}");
-                    max
-                }
-            },
-        };
-        Upload {
-            writes: get(WRITES_ENV, Self::MAX.writes),
-            window: get(WINDOW_ENV, Self::MAX.window),
         }
     }
 }
@@ -318,7 +285,6 @@ impl Connection {
             label,
             vpn,
         } = self;
-        let upload = Upload::from_env();
         let mut s = Session::new(conn_id);
         // Answers are taken in the order the writes were sent.
         let mut writes = FuturesOrdered::new();
@@ -327,27 +293,20 @@ impl Connection {
 
         let end = loop {
             if !s.events_done {
-                while writes.len() < upload.writes {
-                    match s.next_write(upload.window) {
+                while writes.len() < VpnTcpWrite::MAX_IN_FLIGHT {
+                    match s.next_write() {
                         Some(msg) => writes.push_back(send_write(&endpoint, msg)),
                         None => break,
                     }
                 }
-                s.stats.most_in_flight = s.stats.most_in_flight.max(writes.len());
             }
             if s.events_done && !s.has_out() {
                 break Ok(());
             }
             let reading = !s.client_closed
                 && !s.events_done
-                && s.upstream.len() + s.in_flight < upload.window;
+                && s.upstream.len() + s.in_flight < VpnTcpWrite::MAX_IN_FLIGHT_DATA;
             let has_out = s.has_out();
-            s.stats
-                .waiting
-                .set(!s.events_done && !s.upstream.is_empty());
-            s.stats
-                .full
-                .set(!s.client_closed && !s.events_done && !reading);
 
             tokio::select! {
                 frame = frames.next(), if reading => match frame {
@@ -355,7 +314,11 @@ impl Connection {
                     Some(Err(e)) => break Err(format!("websocket: {e}")),
                     None => break Err("the client went away".into()),
                 },
-                _ = &mut gone => break Err("the client went away".into()),
+                _ = &mut gone, if !s.client_gone => {
+                    if let Some(abort) = s.on_client_gone() {
+                        break Err(abort);
+                    }
+                }
                 event = events.next(), if s.pending.is_empty() && !s.events_done => {
                     if let Some(abort) = s.on_event(event) {
                         break Err(abort);
@@ -364,7 +327,9 @@ impl Connection {
                 ready = poll_fn(|cx| out.poll_ready(cx)), if has_out => {
                     let sent = ready.and_then(|()| out.start_send(Ok(s.take_out())));
                     if sent.is_err() {
-                        break Err("the client went away".into());
+                        if let Some(abort) = s.on_client_gone() {
+                            break Err(abort);
+                        }
                     }
                 }
                 Some(written) = writes.next(), if !writes.is_empty() => {
@@ -373,11 +338,17 @@ impl Connection {
                     }
                 }
                 _ = heartbeat.tick() => {
-                    if out.is_closed() {
-                        break Err("the client went away".into());
-                    }
                     if !vpn.connected() {
                         break Err("the network was removed".into());
+                    }
+                    if s.client_gone {
+                        continue;
+                    }
+                    if out.is_closed() {
+                        if let Some(abort) = s.on_client_gone() {
+                            break Err(abort);
+                        }
+                        continue;
                     }
                     if !reading {
                         // Not the client's fault.
@@ -394,13 +365,14 @@ impl Connection {
                     if s.events_done {
                         break Ok(());
                     }
+                    if s.client_gone {
+                        break Err("the client went away; the VM did not finish".into());
+                    }
                     break Err("no answer to our websocket `Close`".into());
                 }
             }
         };
 
-        s.stats.waiting.set(false);
-        s.stats.full.set(false);
         match end {
             Ok(()) => log::info!("[tcp-proxy] {label}: closed: {}", s.stats),
             Err(reason) => {
@@ -481,6 +453,9 @@ struct Session {
     ping: bool,
     /// The client's `Close` came: no more data from it.
     client_closed: bool,
+    /// The client's TCP connection ended after its `Close`: nothing more
+    /// goes to it.
+    client_gone: bool,
     /// Our `Close` is queued: nothing may follow it.
     closing: bool,
     /// The exe-unit's stream is over: only the last frames are left to send.
@@ -495,63 +470,19 @@ struct Session {
 struct Stats {
     writes: u64,
     up: u64,
-    /// Writes by size: below 64 KiB, below 512 KiB, larger.
-    sizes: [u64; 3],
-    most_in_flight: usize,
-    /// From sending a write to its answer: the sum and the longest.
-    write_time: Duration,
+    /// From sending a write to its answer.
     longest_write: Duration,
-    /// Client bytes waited for a write to be answered (all on their way).
-    waiting: Span,
-    /// The window was full: the client was not read.
-    full: Span,
     down: u64,
-}
-
-/// How often and how long a condition held.
-#[derive(Default)]
-struct Span {
-    since: Option<Instant>,
-    times: u64,
-    total: Duration,
-}
-
-impl Span {
-    fn set(&mut self, on: bool) {
-        match (on, self.since) {
-            (true, None) => {
-                self.since = Some(Instant::now());
-                self.times += 1;
-            }
-            (false, Some(since)) => {
-                self.total += since.elapsed();
-                self.since = None;
-            }
-            _ => (),
-        }
-    }
 }
 
 impl std::fmt::Display for Stats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mean = self.write_time.as_secs_f64() * 1000.0 / self.writes.max(1) as f64;
         write!(
             f,
-            "up {} B in {} writes (sizes <64K/<512K/more: {}/{}/{}), at most {} at once, \
-             {:.1} ms per write (longest {} ms), data waited for an answer {} times \
-             ({} ms), window full {} times ({} ms); down {} B",
+            "up {} B in {} writes (longest {} ms); down {} B",
             self.up,
             self.writes,
-            self.sizes[0],
-            self.sizes[1],
-            self.sizes[2],
-            self.most_in_flight,
-            mean,
             self.longest_write.as_millis(),
-            self.waiting.times,
-            self.waiting.total.as_millis(),
-            self.full.times,
-            self.full.total.as_millis(),
             self.down
         )
     }
@@ -571,6 +502,7 @@ impl Session {
             pong: None,
             ping: false,
             client_closed: false,
+            client_gone: false,
             closing: false,
             events_done: false,
             last_seen: Instant::now(),
@@ -581,9 +513,9 @@ impl Session {
 
     /// The next write: the client bytes read so far, after the writes on
     /// their way, up to the largest write and as many as leave at most
-    /// `window` bytes on their way.
-    fn next_write(&mut self, window: usize) -> Option<VpnTcpWrite> {
-        let room = window
+    /// [`VpnTcpWrite::MAX_IN_FLIGHT_DATA`] bytes on their way.
+    fn next_write(&mut self) -> Option<VpnTcpWrite> {
+        let room = VpnTcpWrite::MAX_IN_FLIGHT_DATA
             .saturating_sub(self.in_flight)
             .min(VpnTcpWrite::MAX_DATA);
         if self.fin_sent || (self.upstream.is_empty() && !self.fin) {
@@ -601,14 +533,8 @@ impl Session {
         self.fin_sent = fin;
         let offset = self.offset + self.in_flight as u64;
         self.in_flight += data.len();
-        let stats = &mut self.stats;
-        stats.writes += 1;
-        stats.up += data.len() as u64;
-        stats.sizes[match data.len() {
-            n if n < 64 << 10 => 0,
-            n if n < 512 << 10 => 1,
-            _ => 2,
-        }] += 1;
+        self.stats.writes += 1;
+        self.stats.up += data.len() as u64;
         Some(VpnTcpWrite {
             conn_id: self.conn_id.clone(),
             offset,
@@ -627,7 +553,6 @@ impl Session {
             took,
             result,
         } = written;
-        self.stats.write_time += took;
         self.stats.longest_write = self.stats.longest_write.max(took);
         match result {
             Ok(Ok(taken)) if taken == end && end == self.offset + len as u64 => {
@@ -674,6 +599,10 @@ impl Session {
         event: Option<Result<Result<VpnTcpEvent, VpnTcpError>, BusError>>,
     ) -> Option<String> {
         match event {
+            // As a closed TCP socket answers data with RST.
+            Some(Ok(Ok(VpnTcpEvent::Data(_)))) if self.client_gone => {
+                return Some("data from the VM after the client went away".into());
+            }
             Some(Ok(Ok(VpnTcpEvent::Data(data)))) if !self.closing => {
                 self.stats.down += data.len() as u64;
                 self.encode(Message::Binary(data.into()));
@@ -709,6 +638,24 @@ impl Session {
         None
     }
 
+    /// The client's TCP connection ended. After its `Close` that is not an
+    /// abort: the bytes it sent and the FIN still go to the VM, within
+    /// `CLOSE_TIMEOUT`. Before, it is. `Some(reason)` to abort.
+    fn on_client_gone(&mut self) -> Option<String> {
+        if !self.client_closed {
+            return Some("the client went away".into());
+        }
+        if !self.client_gone {
+            self.client_gone = true;
+            self.closing = true;
+            self.pending.clear();
+            (self.ping, self.pong) = (false, None);
+            let limit = Instant::now() + CLOSE_TIMEOUT;
+            self.deadline = Some(self.deadline.map_or(limit, |d| d.min(limit)));
+        }
+        None
+    }
+
     /// The exe-unit is done; the last frames have `CLOSE_TIMEOUT` to go out.
     fn finish(&mut self) {
         self.events_done = true;
@@ -733,13 +680,16 @@ impl Session {
     }
 
     fn encode(&mut self, msg: Message) {
+        if self.client_gone {
+            return;
+        }
         if let Err(e) = self.codec.encode(msg, &mut self.pending) {
             log::warn!("[tcp-proxy] websocket frame not encoded: {e}");
         }
     }
 
     fn has_out(&self) -> bool {
-        self.pong.is_some() || self.ping || !self.pending.is_empty()
+        !self.client_gone && (self.pong.is_some() || self.ping || !self.pending.is_empty())
     }
 
     /// Control frames go first: a client that does not read data still
@@ -1163,9 +1113,7 @@ mod tests {
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            for name in [MODE_ENV, WRITES_ENV, WINDOW_ENV] {
-                std::env::remove_var(name);
-            }
+            std::env::remove_var(MODE_ENV);
         }
     }
 
@@ -1454,9 +1402,13 @@ mod tests {
     }
 
     /// An exe-unit that does not take writes stops reading the client, with
-    /// at most `upload.writes` writes and `upload.window` bytes on their way.
-    async fn bounded_upload(mut f: Fixture, upload: Upload) {
+    /// at most 4 writes and 2 MiB on their way.
+    #[actix_rt::test]
+    async fn slow_exe_unit_bounds_upstream() {
         const LEN: usize = 48 * 1024 * 1024;
+        const WRITES: usize = VpnTcpWrite::MAX_IN_FLIGHT;
+        const WINDOW: usize = VpnTcpWrite::MAX_IN_FLIGHT_DATA;
+        let mut f = Fixture::new("on").await;
         let mut ws = f.connect(STALL).await;
         let client = tokio::task::spawn_local(async move {
             let mut sent = 0;
@@ -1471,8 +1423,8 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(2)).await;
         {
             let log = f.log.borrow();
-            assert_eq!(log.stalled.len(), upload.writes, "writes on their way");
-            assert!(log.received.len() <= upload.window, "bytes on their way");
+            assert_eq!(log.stalled.len(), WRITES, "writes on their way");
+            assert!(log.received.len() <= WINDOW, "bytes on their way");
         }
         assert!(!client.is_finished(), "the whole upload was taken");
 
@@ -1492,51 +1444,48 @@ mod tests {
         let mut expected = vec![0u8; LEN];
         pattern(0, &mut expected);
         assert!(f.log.borrow().received == expected, "uploaded bytes differ");
-        assert_eq!(f.log.borrow().most_stalled, upload.writes);
+        assert_eq!(f.log.borrow().most_stalled, WRITES);
         let most_on_way = f.log.borrow().most_on_way;
-        assert!(
-            most_on_way <= upload.window,
-            "{} B on their way",
-            most_on_way
-        );
+        assert!(most_on_way <= WINDOW, "{} B on their way", most_on_way);
         ws.send(ws::Message::Close(None)).await.unwrap();
         let log = f.log.clone();
         until("the FIN", || log.borrow().fin).await;
         assert_eq!(log.borrow().resets, 0);
     }
 
+    /// A client that goes away right after its `Close`: its bytes and the
+    /// FIN still reach the VM, in order, and nothing is reset.
     #[actix_rt::test]
-    async fn slow_exe_unit_bounds_upstream() {
-        let f = Fixture::new("on").await;
-        bounded_upload(f, Upload::MAX).await;
-    }
-
-    /// `1` and 1 MiB: one write at a time, as version 1 sent.
-    #[actix_rt::test]
-    async fn upload_limits_from_the_environment() {
-        let f = Fixture::new("on").await;
-        std::env::set_var(WRITES_ENV, "1");
-        std::env::set_var(WINDOW_ENV, (1 << 20).to_string());
-        let upload = Upload::from_env();
-        assert_eq!(
-            upload,
-            Upload {
-                writes: 1,
-                window: VpnTcpWrite::MAX_DATA
+    async fn client_closes_and_goes_away() {
+        const LEN: usize = 4 * 1024 * 1024;
+        let mut f = Fixture::new("on").await;
+        let mut ws = f.connect(STALL).await;
+        let client = tokio::task::spawn_local(async move {
+            for n in 0..LEN / ITEM {
+                let mut frame = vec![0u8; ITEM];
+                pattern(n * ITEM, &mut frame);
+                ws.send(ws::Message::Binary(frame.into())).await.unwrap();
             }
-        );
-        bounded_upload(f, upload).await;
-    }
-
-    #[actix_rt::test]
-    async fn upload_limits_are_capped() {
-        let _f = Fixture::new("on").await;
-        std::env::set_var(WRITES_ENV, "100");
-        std::env::set_var(WINDOW_ENV, "x");
-        assert_eq!(Upload::from_env(), Upload::MAX);
-        std::env::set_var(WRITES_ENV, "0");
-        std::env::set_var(WINDOW_ENV, (1u64 << 40).to_string());
-        assert_eq!(Upload::from_env(), Upload::MAX);
+            ws.send(ws::Message::Close(None)).await.unwrap();
+        });
+        let log = f.log.clone();
+        until("writes on their way", || !log.borrow().stalled.is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let release = async {
+            while !log.borrow().fin {
+                log.borrow_mut().release_last();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), release)
+            .await
+            .expect("no FIN");
+        client.await.unwrap();
+        let mut expected = vec![0u8; LEN];
+        pattern(0, &mut expected);
+        assert!(log.borrow().received == expected, "uploaded bytes differ");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(log.borrow().resets, 0);
     }
 
     /// More client bytes read than the window (a frame comes after the
@@ -1547,7 +1496,7 @@ mod tests {
         let mut s = Session::new("c".into());
         s.upstream = vec![1; window + ITEM];
         let mut writes = Vec::new();
-        while let Some(w) = s.next_write(window) {
+        while let Some(w) = s.next_write() {
             writes.push((w.offset, w.data.len(), w.fin));
         }
         let max = VpnTcpWrite::MAX_DATA;
@@ -1563,9 +1512,9 @@ mod tests {
             result: Ok(Ok(max as u64)),
         };
         assert_eq!(s.on_written(answer), None);
-        let w = s.next_write(window).unwrap();
+        let w = s.next_write().unwrap();
         assert_eq!((w.offset, w.data.len(), w.fin), (window as u64, ITEM, true));
-        assert!(s.next_write(window).is_none());
+        assert!(s.next_write().is_none());
         assert_eq!(s.in_flight, max + ITEM);
     }
 

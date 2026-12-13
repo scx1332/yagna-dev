@@ -215,12 +215,8 @@ pub struct VpnTcpOpen {
 }
 
 impl VpnTcpOpen {
-    /// 2: up to [`VpnTcpWrite::MAX_IN_FLIGHT`] writes on their way at once.
-    /// 1: one write at a time.
-    /// The ExeUnit takes both.
+    /// The only version the ExeUnit takes; others get `BadRequest`.
     pub const VERSION: u16 = 2;
-    /// The oldest version the ExeUnit takes.
-    pub const MIN_VERSION: u16 = 1;
 }
 
 impl RpcStreamMessage for VpnTcpOpen {

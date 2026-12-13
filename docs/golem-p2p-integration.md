@@ -285,14 +285,37 @@ both sides; with `off` nothing changes. Design: `docs/vpn-tcp-proxy-design.md`
   proxy runs only if the runtime has the `vpn-connect` capability and accepts
   `VPN_CONNECT`.
 * Bounds in the exe-unit: only the agreement's requestor, only this VM's
-  own VPN address, 32 connections, 10 opens per second (burst 20), writes
+  own VPN address, 32 connections, 10 opens per second (32 at once), writes
   up to 1 MiB, a connect timeout up to 30 s; every connection is reset when
   the activity ends. The requestor resets its connections when it removes
-  the network (the exe-unit is not told about that).
-* Close rules: the client's websocket `Close` sends a FIN to the VM; the VM's
-  FIN gives `Close(1000)`, its reset `Close(1011)`; a client that is gone,
-  silent for 10 s, or does not answer our `Close` in 10 s resets the
-  connection in the VM.
+  the network (the exe-unit is not told about that). The numbers are fixed
+  in code (`Limits::default`), not configuration.
+* Per connection at most 4 writes (2 MiB) toward the VM and the bus's
+  stream window (1 MiB by default) toward the requestor are on their way,
+  so a connection uses up to 5 QUIC streams of the peer connection, which
+  has 256: 32 connections take up to 160. One connection thus moves about
+  1 MiB per round trip toward the requestor (about 25 MiB/s at 36 ms).
+* Close rules: the client's websocket `Close` sends a FIN to the VM, after
+  all bytes before it; the VM's FIN gives `Close(1000)`, its reset
+  `Close(1011)`. A client that goes away after its `Close` still gets its
+  bytes and the FIN delivered (10 s at most); data from the VM after that
+  resets the connection, as a closed TCP socket would. A client that goes
+  away without a `Close`, is silent for 10 s, or does not answer our
+  `Close` in 10 s resets the connection in the VM.
+* What the VM sees: the connection comes from the VM's own VPN address
+  (over `lo`), not from the requestor's, so firewall rules on `eth0` do not
+  apply to it, and a service bound only to 127.0.0.1 is not reachable.
+* `auto` cannot tell a provider without the proxy from one that is not
+  reached (a bus error on `/from` is lost on the way), so a provider that
+  is not reached also uses frames for 10 minutes; `on` answers 502 there.
+* The provider's bus link to the exe-unit is TCP by default, and
+  `ya-service-bus` does not set `TCP_NODELAY` on it (neither on connect nor
+  in the router). A write's answer followed by the VM's reply then waits
+  for a delayed ACK: about 40 ms per request/response (measured on one
+  host: 43 ms p50 over TCP, 0.27 ms with `TCP_NODELAY` or a Unix socket
+  `GSB_URL`). Frames do not send that pair and are not affected. The fix
+  belongs in `ya-service-bus` (`set_nodelay(true)` in `tcp()` and in the
+  router's `bind_tcp`); until then a provider can use a `unix:` `GSB_URL`.
 
 ## Changes needed in golem-p2p
 

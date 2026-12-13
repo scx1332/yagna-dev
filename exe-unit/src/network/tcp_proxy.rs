@@ -63,6 +63,9 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// that its caller went away (`CallCancel`) only by failing its next reply,
 /// and an idle connection sends none.
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// How long the error that ends a connection waits for room in the reply
+/// stream.
+const ERROR_TIMEOUT: Duration = Duration::from_secs(5);
 /// How far beyond the bytes written a write's data may end.
 const MAX_AHEAD: u64 = VpnTcpWrite::MAX_IN_FLIGHT_DATA as u64;
 
@@ -71,7 +74,8 @@ type Reply = mpsc::Sender<Result<VpnTcpEvent, VpnTcpError>>;
 #[derive(Clone, Debug)]
 pub(crate) struct Limits {
     pub connections: usize,
-    /// Opens per second, and how many may come at once.
+    /// Opens per second, and how many may come at once: a full set of
+    /// connections.
     pub open_rate: f64,
     pub open_burst: f64,
     pub connect_timeout: Duration,
@@ -82,7 +86,7 @@ impl Default for Limits {
         Limits {
             connections: 32,
             open_rate: 10.0,
-            open_burst: 20.0,
+            open_burst: 32.0,
             connect_timeout: Duration::from_secs(30),
         }
     }
@@ -273,35 +277,14 @@ struct ConnStats {
     writes: u64,
     up: u64,
     down: u64,
-    /// Writes that came before an earlier one (with a gap before their
-    /// `offset`), and the end of the data of the writes come so far.
-    early: u64,
-    received_end: u64,
-    most_queued: usize,
-    /// Time spent passing bytes to the VM side, from the start of the
-    /// first write to the end of the last.
-    writing: Duration,
-    first: Option<Instant>,
-    last: Option<Instant>,
 }
 
 impl std::fmt::Display for ConnStats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let span = match (self.first, self.last) {
-            (Some(first), Some(last)) => last.duration_since(first),
-            _ => Duration::ZERO,
-        };
         write!(
             f,
-            "up {} B in {} writes ({} ahead of an earlier one, at most {} at once), \
-             {} ms of {} ms writing to the VM; down {} B",
-            self.up,
-            self.writes,
-            self.early,
-            self.most_queued,
-            self.writing.as_millis(),
-            span.as_millis(),
-            self.down
+            "up {} B in {} writes; down {} B",
+            self.up, self.writes, self.down
         )
     }
 }
@@ -364,7 +347,7 @@ impl State {
         // Only the addresses of this VM are bound, so this holds for every
         // call that gets here.
         let ip = *self.targets.get(target).ok_or(VpnTcpError::Forbidden)?;
-        if !(VpnTcpOpen::MIN_VERSION..=VpnTcpOpen::VERSION).contains(&msg.version) {
+        if msg.version != VpnTcpOpen::VERSION {
             return Err(VpnTcpError::BadRequest(format!(
                 "version {} not supported",
                 msg.version
@@ -446,12 +429,6 @@ impl State {
         } else {
             conn.queued += 1;
             conn.queued_bytes += msg.data.len();
-            let stats = &mut conn.stats;
-            stats.most_queued = stats.most_queued.max(conn.queued);
-            if msg.offset > stats.received_end {
-                stats.early += 1;
-            }
-            stats.received_end = stats.received_end.max(msg.offset + len);
             return Ok((conn.turn.clone(), conn.abort.clone()));
         };
         log::debug!("[tcp-proxy] {}: reset by a write: {error}", msg.conn_id);
@@ -491,7 +468,6 @@ impl State {
         len: usize,
         fin: bool,
         result: std::io::Result<()>,
-        started: Instant,
     ) -> Result<u64, VpnTcpError> {
         let conn = match self.conns.get_mut(conn_id) {
             Some(conn) if !conn.abort.is_cancelled() => conn,
@@ -510,13 +486,8 @@ impl State {
                 let _ = tx.send(());
             }
         }
-        let stats = &mut conn.stats;
-        let now = Instant::now();
-        stats.writes += 1;
-        stats.up += len as u64;
-        stats.writing += now.duration_since(started);
-        stats.first.get_or_insert(started);
-        stats.last = Some(now);
+        conn.stats.writes += 1;
+        conn.stats.up += len as u64;
         Ok(conn.written)
     }
 
@@ -574,9 +545,9 @@ async fn connection(state: Rc<RefCell<State>>, conn: Opened, mut reply: Reply) {
         }
         Err(e) => {
             log::debug!("[tcp-proxy] {conn_id}: {e}");
-            // A caller that does not read gets no error, only the end of
+            // A caller that does not read for that long gets only the end of
             // the stream, which tells it the same.
-            let _ = reply.try_send(Err(e));
+            let _ = tokio::time::timeout(ERROR_TIMEOUT, reply.send(Err(e))).await;
         }
     }
 }
@@ -692,17 +663,15 @@ async fn write(
         }
     };
     queued.running = true;
-    let started = Instant::now();
     let result = tokio::select! {
         result = write_all(&stream, &msg.data, msg.fin) => result,
         _ = abort.cancelled() => return Err(VpnTcpError::Reset),
     };
     queued.running = false;
     // Not the tail expression: its `RefMut` would outlive `queued`.
-    let taken =
-        state
-            .borrow_mut()
-            .end_write(&msg.conn_id, msg.data.len(), msg.fin, result, started);
+    let taken = state
+        .borrow_mut()
+        .end_write(&msg.conn_id, msg.data.len(), msg.fin, result);
     taken
 }
 
@@ -1274,18 +1243,23 @@ mod tests {
 
     #[actix_rt::test]
     async fn open_rate_limit() {
-        let f = Fixture::new(Limits::default()).await;
+        let limits = Limits {
+            connections: 100,
+            ..Default::default()
+        };
+        let burst = limits.open_burst as u32;
+        let f = Fixture::new(limits).await;
         let mut open = Vec::new();
-        for n in 0..20 {
+        for n in 0..burst {
             let mut events = f.open(&id(n), fake_agent::ECHO);
             connected(&mut events).await;
             open.push(events);
         }
-        let mut events = f.open(&id(20), fake_agent::ECHO);
+        let mut events = f.open(&id(burst), fake_agent::ECHO);
         assert_eq!(next(&mut events).await, Some(Err(VpnTcpError::Busy)));
         // 10 per second.
         tokio::time::sleep(Duration::from_millis(250)).await;
-        let mut events = f.open(&id(21), fake_agent::ECHO);
+        let mut events = f.open(&id(burst + 1), fake_agent::ECHO);
         connected(&mut events).await;
     }
 
@@ -1346,18 +1320,12 @@ mod tests {
         assert!(matches!(bad_id, Some(Ok(Err(VpnTcpError::BadRequest(_))))));
         let bad_id = f.open("not hex", fake_agent::ECHO).next().await;
         assert!(matches!(bad_id, Some(Ok(Err(VpnTcpError::BadRequest(_))))));
-        let newer = VpnTcpOpen::VERSION + 1;
-        let newer = open_version(&f.addr, REQUESTOR, &id(4), fake_agent::ECHO, newer)
-            .next()
-            .await;
-        assert!(matches!(newer, Some(Ok(Err(VpnTcpError::BadRequest(_))))));
-        // Version 1: one write at a time, which is still taken.
-        let mut v1 = open_version(&f.addr, REQUESTOR, &id(5), fake_agent::ECHO, 1);
-        connected(&mut v1).await;
-        assert_eq!(f.write(&id(5), 0, b"", true).await, Ok(0));
-        assert_eq!(read_to_eof(&mut v1).await, b"");
-        assert_eq!(next(&mut v1).await, Some(Ok(VpnTcpEvent::Closed)));
-        assert!(!f.done().await.aborted);
+        for version in [1, VpnTcpOpen::VERSION + 1] {
+            let other = open_version(&f.addr, REQUESTOR, &id(4), fake_agent::ECHO, version)
+                .next()
+                .await;
+            assert!(matches!(other, Some(Ok(Err(VpnTcpError::BadRequest(_))))));
+        }
 
         // A stranger can neither write to nor reset the connection.
         let stranger = f.write_as(STRANGER, &id(1), 0, b"x", false, true).await;
