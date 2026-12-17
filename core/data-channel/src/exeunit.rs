@@ -11,12 +11,13 @@
 //! dispatched, whenever it comes: the requestor then sends the same request
 //! to the provider's yagna. No other code promises that.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
@@ -251,7 +252,13 @@ impl CallServer {
     async fn serve_incoming(self: Arc<Self>, incoming: IncomingStream) {
         let from = incoming.from();
         let (mut send, mut recv) = incoming.into_streams();
-        match self.serve_call(from, &mut recv, &mut send).await {
+        // The requestor stopped reading (it resets a call its own caller
+        // abandoned), or the connection is gone.
+        let gone = send.stopped().map(|_| ());
+        match self
+            .serve_call_until(from, &mut recv, &mut send, gone)
+            .await
+        {
             Outcome::Refused(code) => {
                 let _ = send.reset(code);
                 let _ = recv.stop(code);
@@ -284,6 +291,26 @@ impl CallServer {
     where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
+    {
+        self.serve_call_until(from, recv, send, std::future::pending())
+            .await
+    }
+
+    /// [`CallServer::serve_call`] that also ends when `gone` does: the
+    /// caller no longer reads the replies. Without it a call whose handler
+    /// is silent (the output stream of a finished batch) would keep its
+    /// request slot until the handler ends, which may be never.
+    pub async fn serve_call_until<R, W, G>(
+        &self,
+        from: NodeId,
+        recv: &mut R,
+        send: &mut W,
+        gone: G,
+    ) -> Outcome
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+        G: Future<Output = ()>,
     {
         if from != self.scope.requestor {
             return self.refuse(codes::NOT_ADMITTED, from, "not the requestor");
@@ -346,11 +373,18 @@ impl CallServer {
         CallStats::add(&self.stats.dispatched);
 
         let request_id = request.request_id;
+        tokio::pin!(gone);
         loop {
-            let item = rx
-                .recv()
-                .await
-                .unwrap_or_else(|| Err(Error::GsbFailure("call ended without a reply".into())));
+            let item = tokio::select! {
+                item = rx.recv() => item,
+                _ = &mut gone => {
+                    // Dropping `rx` ends the local call.
+                    log::debug!("ExeUnit endpoint: {from} abandoned its call");
+                    return Outcome::Broken;
+                }
+            };
+            let item =
+                item.unwrap_or_else(|| Err(Error::GsbFailure("call ended without a reply".into())));
             let (message, last) = match item {
                 Ok(chunk) => {
                     let last = chunk.is_full();
@@ -800,5 +834,51 @@ mod tests {
             .await;
         assert_eq!(task.await.unwrap(), Outcome::Broken);
         call.replies.closed().await;
+    }
+
+    /// A caller that stops reading while the handler is silent frees its
+    /// slot at once, and the handler's stream is dropped.
+    #[tokio::test]
+    async fn abandoned_silent_call_frees_its_slot() {
+        let limits = Limits {
+            requests: 1,
+            ..Default::default()
+        };
+        let (server, mut calls) = server(limits);
+        let (mut client, server_side) = duplex(1 << 16);
+        client
+            .write_all(&call("StreamExecBatchResults"))
+            .await
+            .unwrap();
+        let (gone_tx, gone_rx) = tokio::sync::oneshot::channel::<()>();
+        let serving = server.clone();
+        let task = tokio::spawn(async move {
+            let (mut recv, mut send) = tokio::io::split(server_side);
+            let gone = async {
+                let _ = gone_rx.await;
+            };
+            serving
+                .serve_call_until(node(R), &mut recv, &mut send, gone)
+                .await
+        });
+        // Dispatched; the handler says nothing and the client stays open.
+        let silent = calls.recv().await.unwrap();
+        // The only slot is taken.
+        let (outcome, _) = run(server.clone(), node(R), call("Exec")).await;
+        assert_eq!(outcome, Outcome::Refused(codes::BUSY));
+
+        gone_tx.send(()).unwrap();
+        assert_eq!(task.await.unwrap(), Outcome::Broken);
+        silent.replies.closed().await;
+
+        // The slot is free again.
+        let answer = tokio::spawn(async move {
+            let call = calls.recv().await.unwrap();
+            let _ = call.replies.send(Ok(ResponseChunk::Full(vec![1]))).await;
+        });
+        let (outcome, _) = run(server, node(R), call("Exec")).await;
+        assert_eq!(outcome, Outcome::Answered);
+        answer.await.unwrap();
+        drop(client);
     }
 }
