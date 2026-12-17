@@ -440,6 +440,24 @@ mod test {
         );
     }
 
+    /// A stream that broke (the connection to the provider was lost) fails
+    /// the response body, so the HTTP client does not take it for a command
+    /// that finished.
+    #[actix_rt::test]
+    async fn broken_event_stream_fails_the_response() {
+        let events = stream::iter(vec![
+            Ok::<_, Error>(1u32),
+            Err(Error::Service("connection lost".into())),
+        ]);
+        let sse = event_stream(events, PING);
+        let items: Vec<_> = tokio::time::timeout(PING * 5, sse.collect())
+            .await
+            .expect("the response did not end");
+        assert_eq!(items.len(), 2);
+        assert!(items[0].is_ok());
+        assert!(items[1].is_err(), "the error was swallowed");
+    }
+
     /// When the event stream ends, so does the response.
     #[actix_rt::test]
     async fn response_ends_with_the_events() {

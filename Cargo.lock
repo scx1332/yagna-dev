@@ -12638,7 +12638,7 @@ dependencies = [
 [[package]]
 name = "ya-sb-proto"
 version = "0.6.2"
-source = "git+https://github.com/scx1332/ya-service-bus.git?rev=00c7692b3436692611c468834b2479f8de48bd86#00c7692b3436692611c468834b2479f8de48bd86"
+source = "git+https://github.com/scx1332/ya-service-bus.git?rev=f8cd93d48003707a4c92ea45962474bd93dbc5ea#f8cd93d48003707a4c92ea45962474bd93dbc5ea"
 dependencies = [
  "bytes 1.11.1",
  "directories",
@@ -12653,7 +12653,7 @@ dependencies = [
 [[package]]
 name = "ya-sb-router"
 version = "0.6.4"
-source = "git+https://github.com/scx1332/ya-service-bus.git?rev=00c7692b3436692611c468834b2479f8de48bd86#00c7692b3436692611c468834b2479f8de48bd86"
+source = "git+https://github.com/scx1332/ya-service-bus.git?rev=f8cd93d48003707a4c92ea45962474bd93dbc5ea#f8cd93d48003707a4c92ea45962474bd93dbc5ea"
 dependencies = [
  "actix",
  "actix-files",
@@ -12687,7 +12687,7 @@ dependencies = [
 [[package]]
 name = "ya-sb-util"
 version = "0.5.1"
-source = "git+https://github.com/scx1332/ya-service-bus.git?rev=00c7692b3436692611c468834b2479f8de48bd86#00c7692b3436692611c468834b2479f8de48bd86"
+source = "git+https://github.com/scx1332/ya-service-bus.git?rev=f8cd93d48003707a4c92ea45962474bd93dbc5ea#f8cd93d48003707a4c92ea45962474bd93dbc5ea"
 dependencies = [
  "actix",
  "bitflags 1.3.2",
@@ -12772,7 +12772,7 @@ dependencies = [
 [[package]]
 name = "ya-service-bus"
 version = "0.7.3"
-source = "git+https://github.com/scx1332/ya-service-bus.git?rev=00c7692b3436692611c468834b2479f8de48bd86#00c7692b3436692611c468834b2479f8de48bd86"
+source = "git+https://github.com/scx1332/ya-service-bus.git?rev=f8cd93d48003707a4c92ea45962474bd93dbc5ea#f8cd93d48003707a4c92ea45962474bd93dbc5ea"
 dependencies = [
  "actix",
  "flexbuffers",
