@@ -10,6 +10,7 @@ mod common;
 mod dao;
 mod data_channel;
 pub mod db;
+mod exeunit_endpoint;
 
 mod api;
 mod cli;

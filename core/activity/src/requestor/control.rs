@@ -22,6 +22,7 @@ use ya_service_bus::{timeout::IntoTimeoutFuture, RpcEndpoint};
 
 use crate::common::*;
 use crate::dao::ActivityDao;
+use crate::exeunit_endpoint;
 use crate::{error::Error, Result};
 
 /// Interval of `:ping` comments in a stream of batch results, so that proxies
@@ -107,6 +108,9 @@ async fn create_activity(
     db.as_dao::<ActivityDao>()
         .create_if_not_exists(create_resp.activity_id(), agreement_id)
         .await?;
+    if let Some(offer) = create_resp.endpoint() {
+        exeunit_endpoint::admit(&db, &agreement, create_resp.activity_id(), offer).await;
+    }
 
     let create_result = CreateActivityResult {
         activity_id: create_resp.activity_id().into(),
@@ -142,10 +146,13 @@ async fn destroy_activity(
         agreement_id: agreement.agreement_id.clone(),
         timeout: query.timeout,
     };
-    agreement_provider_service(&id, &agreement)?
+    let destroyed = agreement_provider_service(&id, &agreement)?
         .send(msg)
         .timeout(timeout_margin(query.timeout)?)
-        .await???;
+        .await;
+    // Also when the destroy failed: the activity is over for us.
+    exeunit_endpoint::revoke(&path.activity_id).await;
+    destroyed???;
 
     set_persisted_state(
         &db,

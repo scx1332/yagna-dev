@@ -344,6 +344,11 @@ pub mod local {
         /// requestors).
         pub transport: String,
         pub versions: Vec<u16>,
+        /// `YA_EXEUNIT_ENDPOINT`: ExeUnits run an endpoint of their own for
+        /// the requestor's calls and register it before `Initialized`.
+        /// Relays, CA and transport above apply to it too.
+        #[serde(default)]
+        pub exeunit_endpoint: bool,
     }
 
     /// Requestor side, from the activity service after it checked an offer.
@@ -361,6 +366,14 @@ pub mod local {
         pub record: Vec<u8>,
         /// Unix seconds.
         pub until: u64,
+        /// Keep a connection to the endpoint (an ExeUnit's own endpoint;
+        /// file endpoints dial us).
+        #[serde(default)]
+        pub dial: bool,
+        /// Protocols the endpoint is admitted for (`ya_data_channel`
+        /// versions). Empty: files (stage 1).
+        #[serde(default)]
+        pub versions: Vec<u16>,
     }
 
     impl RpcMessage for AdmitDataPeer {
@@ -368,6 +381,38 @@ pub mod local {
         type Item = AdmittedDataPeer;
         type Error = GenericNetError;
     }
+
+    /// Requestor side: the activity ended; net drops its admitted
+    /// endpoints, closes their connections and stops dialing them.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RevokeDataPeers {
+        pub activity_id: String,
+    }
+
+    impl RpcMessage for RevokeDataPeers {
+        const ID: &'static str = "RevokeDataPeers";
+        type Item = ();
+        type Error = GenericNetError;
+    }
+
+    /// The verified record of `node` this node's net knows (from a
+    /// connection or the directory), if any.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct GetPeerRecord {
+        pub node: NodeId,
+    }
+
+    impl RpcMessage for GetPeerRecord {
+        const ID: &'static str = "GetPeerRecord";
+        type Item = Option<PeerRecord>;
+        type Error = GenericNetError;
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct PeerRecord(#[serde(with = "serde_bytes")] pub Vec<u8>);
 
     #[derive(Clone, Debug, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -576,6 +621,64 @@ mod tests {
             net_service(node_id),
             "/net/0xbabe000000000000000000000000000000000000".to_string()
         );
+    }
+
+    #[test]
+    fn data_channel_fields_default_off() {
+        use local::{AdmitDataPeer, DataChannelConfig};
+        use ya_service_bus::serialization;
+
+        /// The messages before the ExeUnit endpoint fields.
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OldConfig {
+            enabled: bool,
+            relay_urls: Vec<String>,
+            relay_ca_pem: Option<String>,
+            transport: String,
+            versions: Vec<u16>,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OldAdmit {
+            activity_id: String,
+            requestor_id: NodeId,
+            provider_id: NodeId,
+            subject: NodeId,
+            subject_endpoint: [u8; 32],
+            subject_instance: [u8; 16],
+            #[serde(with = "serde_bytes")]
+            record: Vec<u8>,
+            until: u64,
+        }
+
+        let config = OldConfig {
+            enabled: true,
+            relay_urls: vec![],
+            relay_ca_pem: None,
+            transport: "auto".into(),
+            versions: vec![1],
+        };
+        let config: DataChannelConfig =
+            serialization::from_slice(&serialization::to_vec(&config).unwrap()).unwrap();
+        assert!(config.enabled && !config.exeunit_endpoint);
+
+        let id = NodeId::from([1u8; 20]);
+        let admit = OldAdmit {
+            activity_id: "a".into(),
+            requestor_id: id,
+            provider_id: id,
+            subject: id,
+            subject_endpoint: [2; 32],
+            subject_instance: [3; 16],
+            record: vec![4; 10],
+            until: 5,
+        };
+        let admit: AdmitDataPeer =
+            serialization::from_slice(&serialization::to_vec(&admit).unwrap()).unwrap();
+        assert!(!admit.dial);
+        assert!(admit.versions.is_empty());
+        assert_eq!(admit.record, vec![4; 10]);
     }
 
     #[test]

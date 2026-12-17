@@ -1,7 +1,7 @@
 use ya_persistence::executor::DbExecutor;
 use ya_service_api_interfaces::{Provider, Service};
 
-use crate::{api, data_channel, db::migrations, provider, TrackerRef};
+use crate::{api, data_channel, db::migrations, exeunit_endpoint, provider, TrackerRef};
 
 pub struct Activity;
 
@@ -18,6 +18,7 @@ impl Activity {
         db.apply_migration(migrations::MIGRATIONS)?;
         provider::service::bind_gsb(&db, tracker_ref);
         data_channel::bind_gsb(&db);
+        exeunit_endpoint::bind_gsb(&db);
         Ok(())
     }
 

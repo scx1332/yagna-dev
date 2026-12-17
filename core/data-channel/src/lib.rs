@@ -15,9 +15,15 @@
 //!   dials, so that a direct path can form ([`nat`]).
 //!
 //! Stage 1: downloads (`Get`) only, open networks only.
+//!
+//! The same parts also give an ExeUnit an endpoint of its own for the
+//! requestor's calls ([`exeunit`]): there the requestor dials and the
+//! ExeUnit serves.
 
 pub mod admission;
 pub mod client;
+pub mod exeunit;
+pub mod gsb;
 pub mod nat;
 pub mod proto;
 pub mod ranges;

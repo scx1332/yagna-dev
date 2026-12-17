@@ -655,7 +655,7 @@ async fn serve_stream(
     // authenticated connection; the caller field of the message is not used.
     let caller = from_p2p(incoming.from());
     let to = from_p2p(incoming.to());
-    let conn = (data.enabled() || dg.mode().receives())
+    let conn = (data.gate_enabled() || dg.mode().receives())
         .then(|| (incoming.connection().clone(), incoming.peer().clone()));
     // Raw streams: dropping an untaken `IncomingStream` would reset it.
     let (mut send, mut recv) = incoming.into_streams();
@@ -668,7 +668,7 @@ async fn serve_stream(
                     data.admissions().is_data_peer(&conn.remote_endpoint_id())
                 })
             };
-            match data::route(data.enabled(), &prefix, is_data_peer) {
+            match data::route(data.gate_enabled(), &prefix, is_data_peer) {
                 Route::Gsb if prefix == PUSH_PREAMBLE => {
                     let binder = match conn {
                         // The return half carries the answers to binds.
@@ -692,6 +692,7 @@ async fn serve_stream(
                     return;
                 }
                 Route::Reset(code) => {
+                    // Also ExeUnit endpoints: they only answer our calls.
                     log::debug!("Net: GSB stream from data endpoint {caller} refused");
                     let _ = send.reset(code);
                     let _ = recv.stop(code);
@@ -1301,6 +1302,7 @@ mod tests {
 
         let now = SystemTime::now();
         let admission = Admission {
+            kind: Default::default(),
             activity_id: "activity".into(),
             requestor: to_p2p(to),
             provider: to_p2p(from),

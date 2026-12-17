@@ -19,7 +19,7 @@ use tokio::time::timeout;
 use golem_p2p::iroh::endpoint::VarInt;
 use golem_p2p::{Connection, NodeId, RecvStream, SendStream, VerifiedRecord};
 
-use crate::admission::{AdmissionRef, Admissions};
+use crate::admission::{AdmissionKind, AdmissionRef, Admissions};
 use crate::proto::{
     codes, read_frame, valid_name, write_frame, Accept, End, ErrorCode, ErrorFrame, Frame,
     FrameError, Open,
@@ -325,10 +325,10 @@ pub async fn serve_admitted(
 ) {
     let endpoint = conn.remote_endpoint_id();
     let admission = match admissions.get(&endpoint, Instant::now()) {
-        Some(admission) => admission,
-        None => {
+        Some(admission) if admission.admission.kind == AdmissionKind::Files => admission,
+        _ => {
             log::debug!(
-                "Data channel: stream of {:?} refused, endpoint not admitted",
+                "Data channel: stream of {:?} refused, endpoint not admitted for files",
                 peer.identities()
             );
             let _ = send.reset(codes::NOT_ADMITTED);
@@ -439,6 +439,7 @@ mod tests {
         let now = SystemTime::now();
         t.admit(
             Admission {
+                kind: crate::admission::AdmissionKind::Files,
                 activity_id: "act".into(),
                 requestor: me(),
                 provider: NodeId::from_bytes([2; 20]),

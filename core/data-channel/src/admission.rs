@@ -18,15 +18,33 @@ pub const MAX_ADMISSIONS: usize = 1024;
 /// An admission without any connection from its endpoint for this long
 /// expires. Stage 1 has no revoke, so this is what ends most admissions.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
-/// Hard cap of an admission, whatever the caller asked for.
+/// Hard cap of a file admission, whatever the caller asked for.
 pub const MAX_ADMISSION: Duration = Duration::from_secs(24 * 3600);
+/// Cap of an ExeUnit endpoint's admission. Not meant to end it: that is
+/// the activity's destroy (revoke), or [`IDLE_TIMEOUT`] without a
+/// connection once the ExeUnit is gone.
+pub const MAX_EXEUNIT_ADMISSION: Duration = Duration::from_secs(365 * 24 * 3600);
 /// Data streams served at once, per endpoint and in total. Far below
 /// golem-p2p's 256 incoming streams per connection.
 pub const STREAMS_PER_ENDPOINT: usize = 16;
 pub const STREAMS_TOTAL: usize = 128;
 
+/// What an admitted endpoint may do. Exactly one per admission: the stream
+/// gate checks the stream against it, so an endpoint admitted for calls
+/// never gets file streams and the reverse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdmissionKind {
+    /// Stage 1: the ExeUnit dials and opens data streams (gftp).
+    #[default]
+    Files,
+    /// The ExeUnit's own endpoint: we dial it and send calls; it opens
+    /// nothing.
+    ExeUnit,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Admission {
+    pub kind: AdmissionKind,
     pub activity_id: String,
     pub requestor: NodeId,
     pub provider: NodeId,
@@ -42,6 +60,8 @@ pub enum AdmitError {
     Full,
     #[error("admission already expired")]
     Expired,
+    #[error("endpoint already admitted for another kind of use")]
+    Kind,
 }
 
 struct Entry {
@@ -98,23 +118,34 @@ impl Admissions {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Admits `a.endpoint` until `a.until` (capped at 24 h). A known endpoint
-    /// is updated and keeps its streams. Returns the endpoints evicted to
-    /// make room, whose connections the caller closes.
+    /// Admits `a.endpoint` until `a.until` (capped at 24 h for files). A
+    /// known endpoint is updated and keeps its streams; it cannot change its
+    /// kind. Returns the endpoints evicted to make room, whose connections
+    /// the caller closes.
     pub fn admit(
         &self,
         mut a: Admission,
         now: SystemTime,
         mono: Instant,
     ) -> Result<(Arc<Admission>, Vec<EndpointId>), AdmitError> {
+        let cap = match a.kind {
+            AdmissionKind::Files => MAX_ADMISSION,
+            AdmissionKind::ExeUnit => MAX_EXEUNIT_ADMISSION,
+        };
         let lifetime = match a.until.duration_since(now) {
-            Ok(d) if !d.is_zero() => d.min(MAX_ADMISSION),
+            Ok(d) if !d.is_zero() => d.min(cap),
             _ => return Err(AdmitError::Expired),
         };
         a.until = now + lifetime;
         let deadline = mono + lifetime;
 
         let mut map = self.lock();
+        if map
+            .get(&a.endpoint)
+            .is_some_and(|e| e.admission.kind != a.kind)
+        {
+            return Err(AdmitError::Kind);
+        }
         let mut evicted = Vec::new();
         if !map.contains_key(&a.endpoint) {
             let mut same: Vec<(Instant, EndpointId)> = map
@@ -243,6 +274,7 @@ mod tests {
 
     fn admission(activity: &str, ep: EndpointId, until: SystemTime) -> Admission {
         Admission {
+            kind: AdmissionKind::Files,
             activity_id: activity.into(),
             requestor: NodeId::from_bytes([1; 20]),
             provider: NodeId::from_bytes([2; 20]),
@@ -376,6 +408,49 @@ mod tests {
         t.mark_connected([long], mono + MAX_ADMISSION - minute);
         assert!(t.sweep(mono + MAX_ADMISSION - minute).is_empty());
         assert_eq!(t.sweep(mono + MAX_ADMISSION), vec![long]);
+    }
+
+    #[test]
+    fn one_kind_per_admission() {
+        let t = Admissions::default();
+        let (now, mono) = (SystemTime::now(), Instant::now());
+        let (files, calls) = (endpoint(), endpoint());
+        t.admit(admission("x", files, now + HOUR), now, mono)
+            .unwrap();
+        let exeunit = |ep, until| Admission {
+            kind: AdmissionKind::ExeUnit,
+            ..admission("x", ep, until)
+        };
+        let (a, _) = t.admit(exeunit(calls, now + 48 * HOUR), now, mono).unwrap();
+        // ExeUnit admissions are not capped at 24 h, but by idleness.
+        assert_eq!(a.until, now + 48 * HOUR);
+        assert_eq!(
+            t.get(&calls, mono).unwrap().admission.kind,
+            AdmissionKind::ExeUnit
+        );
+        assert_eq!(
+            t.get(&files, mono).unwrap().admission.kind,
+            AdmissionKind::Files
+        );
+        // Neither endpoint can be re-admitted as the other kind.
+        assert_eq!(
+            t.admit(exeunit(files, now + HOUR), now, mono),
+            Err(AdmitError::Kind)
+        );
+        assert_eq!(
+            t.admit(admission("x", calls, now + HOUR), now, mono),
+            Err(AdmitError::Kind)
+        );
+        assert_eq!(
+            t.get(&files, mono).unwrap().admission.kind,
+            AdmissionKind::Files
+        );
+        // Both are data peers (no GSB, no broadcasts) and both go on
+        // revoke; idleness ends an ExeUnit admission as any other.
+        assert!(t.is_data_peer(&calls) && t.is_data_peer(&files));
+        assert_eq!(t.sweep(mono + IDLE_TIMEOUT).len(), 2);
+        t.admit(exeunit(calls, now + HOUR), now, mono).unwrap();
+        assert_eq!(t.revoke_activity("x"), vec![calls]);
     }
 
     #[test]

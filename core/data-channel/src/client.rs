@@ -26,6 +26,7 @@ use golem_p2p::{
     SendStream, TransportMode, VerifiedRecord,
 };
 
+use crate::exeunit::CallServer;
 use crate::proto::{
     codes, read_frame, write_frame, Accept, ErrorCode, ErrorFrame, Frame, FrameError, Open,
     PREAMBLE,
@@ -44,6 +45,11 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long [`DataEndpoint`] calls wait for the background bind.
 pub const BIND_WAIT: Duration = Duration::from_secs(10);
+/// Lifetime of the file endpoint's record.
+const RECORD_TTL: Duration = Duration::from_secs(3600);
+/// Lifetime of an ExeUnit endpoint's record: the requestor redials with
+/// it as long as the activity runs, and it is never republished.
+pub const CALLS_RECORD_TTL: Duration = Duration::from_secs(24 * 3600);
 
 pub struct ClientConfig {
     /// Relays, as the items of yagna's `YA_NET_RELAY_URLS`.
@@ -177,13 +183,25 @@ fn relay_tls(pem: &str) -> Result<CaTlsConfig, String> {
     Ok(CaTlsConfig::embedded().with_extra_roots(certs))
 }
 
-async fn bind(cfg: ClientConfig, refused: Arc<AtomicU64>) -> Result<Endpoint, String> {
+/// What the endpoint does with incoming streams.
+enum Serve {
+    /// Nothing is served (files: the ExeUnit opens the streams).
+    Refuse(Arc<AtomicU64>),
+    /// The requestor's calls.
+    Calls(Arc<CallServer>),
+}
+
+async fn bind(cfg: ClientConfig, serve: Serve) -> Result<Endpoint, String> {
     let signer = InMemorySigner::new();
     let me = signer.generate();
+    let ttl = match serve {
+        Serve::Refuse(_) => RECORD_TTL,
+        Serve::Calls(_) => CALLS_RECORD_TTL,
+    };
     let mut builder = Endpoint::builder(signer, Identities::new(me))
         .transport_mode(cfg.transport)
         // Never published; the requestor gets it with the offer.
-        .record_ttl(Duration::from_secs(3600))
+        .record_ttl(ttl)
         .max_connections(4)
         .connect_timeout(CONNECT_TIMEOUT)
         .online_timeout(Duration::from_secs(3));
@@ -198,8 +216,17 @@ async fn bind(cfg: ClientConfig, refused: Arc<AtomicU64>) -> Result<Endpoint, St
     }
     let ep = builder.bind().await.map_err(|e| e.to_string())?;
     tokio::spawn(keep_to_peer(ep.clone(), cfg.peer));
-    tokio::spawn(refuse_incoming(ep.clone(), refused));
+    match serve {
+        Serve::Refuse(refused) => tokio::spawn(refuse_incoming(ep.clone(), refused)),
+        Serve::Calls(server) => tokio::spawn(server.serve(ep.clone())),
+    };
     Ok(ep)
+}
+
+fn has_peer(ep: &Endpoint, peer: &NodeId) -> bool {
+    ep.connections()
+        .iter()
+        .any(|c| !c.is_closed() && c.peer().contains(peer))
 }
 
 fn close_endpoint_of(ep: &Endpoint, record: &VerifiedRecord) {
@@ -281,6 +308,21 @@ async fn refuse_incoming(ep: Endpoint, refused: Arc<AtomicU64>) {
 impl DataEndpoint {
     /// Starts the runtime thread and binds in the background.
     pub fn start(cfg: ClientConfig) -> Result<Self, ClientError> {
+        let refused = Arc::new(AtomicU64::new(0));
+        Self::start_with(cfg, Serve::Refuse(refused.clone()), refused)
+    }
+
+    /// As [`DataEndpoint::start`], for an endpoint that serves the
+    /// requestor's calls with `server` and opens nothing itself.
+    pub fn start_serving(cfg: ClientConfig, server: Arc<CallServer>) -> Result<Self, ClientError> {
+        Self::start_with(cfg, Serve::Calls(server), Default::default())
+    }
+
+    fn start_with(
+        cfg: ClientConfig,
+        serve: Serve,
+        refused: Arc<AtomicU64>,
+    ) -> Result<Self, ClientError> {
         let (handle_tx, handle_rx) = std::sync::mpsc::sync_channel(1);
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         std::thread::Builder::new()
@@ -312,11 +354,9 @@ impl DataEndpoint {
             .map_err(ClientError::Endpoint)?;
 
         let peer = cfg.peer;
-        let refused = Arc::new(AtomicU64::new(0));
         let (state_tx, state) = watch::channel(BindState::Binding);
-        let refused_by_bind = refused.clone();
         rt.spawn(async move {
-            let state = match bind(cfg, refused_by_bind).await {
+            let state = match bind(cfg, serve).await {
                 Ok(ep) => {
                     log::info!(
                         "Data channel: endpoint {} bound as {}",
@@ -366,6 +406,84 @@ impl DataEndpoint {
     /// `record_E`, once bound.
     pub async fn local_record(&self) -> Result<Vec<u8>, ClientError> {
         Ok(self.endpoint().await?.local_record().to_bytes().to_vec())
+    }
+
+    /// Whether the peer has a connection open now (`false` while not bound).
+    pub fn peer_connected(&self) -> bool {
+        match &*self.state.borrow() {
+            BindState::Bound(ep) => has_peer(ep, &self.peer),
+            _ => false,
+        }
+    }
+
+    /// Waits up to `within` for a connection of the peer.
+    pub async fn wait_for_peer(&self, within: Duration) -> bool {
+        let Ok(ep) = self.endpoint().await else {
+            return false;
+        };
+        let peer = self.peer;
+        let task = self.rt.spawn(async move {
+            let mut events = ep.subscribe();
+            if has_peer(&ep, &peer) {
+                return true;
+            }
+            let connected = async {
+                loop {
+                    match events.recv().await {
+                        Ok(Event::Connected { peer: record, .. }) if record.contains(&peer) => {
+                            return true
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if has_peer(&ep, &peer) {
+                                return true;
+                            }
+                        }
+                        Err(_) => return false,
+                    }
+                }
+            };
+            timeout(within, connected).await.unwrap_or(false)
+        });
+        task.await.unwrap_or(false)
+    }
+
+    /// Behind a NAT, opens it toward the peer's `record` now and again
+    /// whenever the peer's connection closes, so that its dial can reach
+    /// us directly (see [`crate::nat`]). Returns the number of addresses
+    /// opened now.
+    pub async fn open_nat_to(&self, record: &[u8]) -> Result<usize, ClientError> {
+        let ep = self.endpoint().await?;
+        let record =
+            VerifiedRecord::verify(record).map_err(|e| ClientError::Grant(e.to_string()))?;
+        if !record.contains(&self.peer) {
+            return Err(ClientError::Grant(format!(
+                "the record does not list the requestor {}",
+                self.peer
+            )));
+        }
+        if !crate::nat::behind_nat(&ep.local_record()) {
+            return Ok(0);
+        }
+        let peer = self.peer;
+        let task = self.rt.spawn(async move {
+            let opened = crate::nat::open_nat(&ep, &record).await;
+            tokio::spawn(async move {
+                use tokio::sync::broadcast::error::RecvError;
+                let mut events = ep.subscribe();
+                loop {
+                    match events.recv().await {
+                        Ok(Event::Disconnected { peer: gone, .. }) if gone.contains(&peer) => {
+                            crate::nat::open_nat(&ep, &record).await;
+                        }
+                        Ok(_) | Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => return,
+                    }
+                }
+            });
+            opened
+        });
+        task.await.map_err(|_| ClientError::Closed)
     }
 
     /// Checks `record_R`, stores it, and connects to `R`.

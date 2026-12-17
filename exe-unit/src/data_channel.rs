@@ -6,6 +6,7 @@
 //! the first gftp download. Whatever fails before the requestor accepted a
 //! download sends that download over GSB.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -86,6 +87,9 @@ struct Inner {
     requestor: NodeId,
     ranges: RangeConfig,
     endpoint: Shared<LocalBoxFuture<'static, Option<Rc<DataEndpoint>>>>,
+    /// Set when the ExeUnit's own endpoint was registered: that takes
+    /// precedence, and gftp then goes through the provider's yagna.
+    calls_endpoint: Rc<Cell<bool>>,
     /// Held while a session is set up, so concurrent transfers make one offer.
     state: Mutex<(State, u32)>,
 }
@@ -104,6 +108,7 @@ impl DataChannel {
         activity_id: Option<String>,
         report_url: Option<String>,
         requestor: Option<NodeId>,
+        calls_endpoint: Rc<Cell<bool>>,
     ) -> Option<DataChannel> {
         let (activity_id, report_url, requestor) = (activity_id?, report_url?, requestor?);
         if std::env::var(KILL_SWITCH).is_ok_and(|v| v.eq_ignore_ascii_case("off")) {
@@ -120,6 +125,7 @@ impl DataChannel {
                 requestor,
                 ranges: range_config(),
                 endpoint,
+                calls_endpoint,
                 state: Mutex::new((State::Idle, 0)),
             }),
         })
@@ -188,6 +194,9 @@ async fn start_endpoint(requestor: NodeId) -> Option<Rc<DataEndpoint>> {
 impl Inner {
     /// The current session, or a new one.
     async fn session(&self) -> Result<Session, String> {
+        if self.calls_endpoint.get() {
+            return Err("the ExeUnit's own endpoint is registered".into());
+        }
         let mut guard = self.state.lock().await;
         let (state, failures) = &mut *guard;
         match state {

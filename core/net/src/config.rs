@@ -96,6 +96,13 @@ pub struct Config {
     #[cfg(feature = "p2p-net")]
     #[structopt(long, env = "YA_DATA_CHANNEL", default_value = "off")]
     pub data_channel: DataChannelMode,
+    /// `p2p` net: ExeUnits get endpoints of their own, and requestors send
+    /// `Exec` and the batch result calls straight to them (`off` or `on`).
+    /// Off by default: the provider refuses their registrations and the
+    /// requestor ignores the endpoints in `Create` answers.
+    #[cfg(feature = "p2p-net")]
+    #[structopt(long, env = "YA_EXEUNIT_ENDPOINT", default_value = "off")]
+    pub exeunit_endpoint: Switch,
     /// `p2p` net: VPN packets (`/udp` pushes) as QUIC datagrams (`off`,
     /// `recv` or `on`). `off` keeps them on the ordered push stream; `recv`
     /// takes datagrams from peers but sends none; `on` also sends them.
@@ -140,6 +147,23 @@ pub enum DataChannelMode {
     /// On, and ExeUnit endpoints use relays only, so requestors do not
     /// learn the addresses of provider machines.
     RelayOnly,
+}
+
+/// An `off`/`on` switch.
+#[cfg(feature = "p2p-net")]
+#[derive(EnumString, IntoStaticStr, Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[strum(serialize_all = "kebab-case")]
+pub enum Switch {
+    #[default]
+    Off,
+    On,
+}
+
+#[cfg(feature = "p2p-net")]
+impl Switch {
+    pub fn is_on(self) -> bool {
+        self == Switch::On
+    }
 }
 
 /// `YA_NET_VPN_DATAGRAMS`.
@@ -268,6 +292,18 @@ mod relay_url_tests {
             assert_eq!(config.data_channel, mode);
         }
         assert!(Config::from_iter_safe(["", "--data-channel", "yes"]).is_err());
+    }
+
+    #[test]
+    fn exeunit_endpoint_is_off_by_default() {
+        use super::Switch;
+        let config = Config::from_iter_safe([""]).unwrap();
+        assert!(!config.exeunit_endpoint.is_on());
+        for (arg, switch) in [("off", Switch::Off), ("on", Switch::On)] {
+            let config = Config::from_iter_safe(["", "--exeunit-endpoint", arg]).unwrap();
+            assert_eq!(config.exeunit_endpoint, switch);
+        }
+        assert!(Config::from_iter_safe(["", "--exeunit-endpoint", "yes"]).is_err());
     }
 
     #[test]

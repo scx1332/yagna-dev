@@ -292,6 +292,8 @@ async fn accept_offer(
             subject_instance: v.subject_instance,
             record: msg.record,
             until: v.expires_at + 3600,
+            dial: false,
+            versions: vec![],
         })
         .await
         .map_err(|e| forbidden(e.to_string()))?

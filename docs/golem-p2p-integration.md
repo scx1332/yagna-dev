@@ -206,6 +206,43 @@ Placeholders that later stages replace:
   `YA_NET_VPN_DATAGRAM_LIMIT` caps the frame size for tests. Counters (sent,
   dropped, stream fallbacks, ICMP, binds) are logged at info level when a
   push stream ends.
+* ExeUnit endpoints, `YA_EXEUNIT_ENDPOINT=off|on`, default `off`, which keeps
+  everything as above. Set on the provider's yagna, each ExeUnit binds a
+  golem-p2p endpoint of its own with a throwaway key and registers it before
+  it reports `Initialized`; the provider identity signs a voucher for it, and
+  the `Create` answer carries voucher and record in a new optional field
+  (older requestors skip it). Set on the requestor's yagna, the endpoint is
+  checked and admitted, and the requestor keeps one more connection per
+  activity to it (it dials, and redials after 1, 2, 4 … 60 s). `Exec`,
+  `GetExecBatchResults`, `StreamExecBatchResults` and `GetRunningCommand` of
+  that activity then go to the ExeUnit as the same GSB frames, one stream per
+  call, without passing the provider's yagna; everything else (state, usage,
+  gftp, VPN, `proxy-http`, SGX) is unchanged.
+  * A call goes through the provider's yagna instead when there is no
+    connection to the ExeUnit, when that connection is relayed while the
+    provider's is direct, when the request is over 8 MiB, or when the ExeUnit
+    refused it before running it. A call that may have reached the ExeUnit is
+    never sent again: its error goes to the caller, so `Exec` cannot run
+    twice.
+  * The ExeUnit serves only the agreement's requestor and only these four
+    calls of its own activity: at most 32 at once, 64 MiB of request bodies
+    in memory, 10 s without progress while reading a request. It closes the
+    endpoint if the requestor has not connected within 60 s. The whole setup
+    has 5 s from the ExeUnit's start; past that, or on any failure, the
+    activity runs without the endpoint.
+  * Destroying the activity revokes the endpoint on the requestor. An
+    activity with a registered endpoint gets no file data channel
+    (`YA_DATA_CHANNEL`). `EXE_UNIT_ENDPOINT=off` in an ExeUnit's environment
+    turns it off for that ExeUnit. Not in SGX builds.
+  * The endpoint's record lives 24 h and is not renewed: a connection that
+    drops later than that is not re-established, and calls go through the
+    provider's yagna from then on. Each dial first asks the directory for
+    the ExeUnit's identity (it is never there), which can delay a dial by up
+    to 10 s when the directory is slow.
+  * Tested: unit tests, and `core/net/tests/p2p_exeunit_endpoint.rs` (two
+    nodes on loopback with stand-ins for the activity service and the
+    ExeUnit). Not tested: two full yagna daemons with a real ExeUnit, NAT,
+    relayed paths, any speed.
 * One TCP send budget per VPN peer, `REQUESTOR_SHARED_SEND_TCP_STACK_SIZE`
   in bytes, default 400 KiB, `0` for the behaviour before (128 KiB per
   connection, no limit together). The requestor's TCP stack runs without congestion control,

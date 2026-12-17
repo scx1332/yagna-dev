@@ -91,6 +91,7 @@
 mod cli;
 mod data;
 mod datagram;
+mod exeunit;
 mod neighbours;
 mod router;
 mod service;

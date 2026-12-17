@@ -53,15 +53,15 @@ fn unavailable(reason: impl Into<String>, retry_after_secs: Option<u32>) -> Open
     }
 }
 
-fn unix(t: SystemTime) -> u64 {
+pub(crate) fn unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-fn to_p2p(id: NodeId) -> ya_data_channel::NodeId {
+pub(crate) fn to_p2p(id: NodeId) -> ya_data_channel::NodeId {
     ya_data_channel::NodeId::from_bytes(id.into_array())
 }
 
-fn from_p2p(id: ya_data_channel::NodeId) -> NodeId {
+pub(crate) fn from_p2p(id: ya_data_channel::NodeId) -> NodeId {
     NodeId::from(*id.as_bytes())
 }
 
@@ -150,19 +150,10 @@ async fn open_data_channel(
         record.instance_id(),
         SystemTime::now(),
     );
-    let payload = voucher.encode();
-    let signature = match bus::service(identity::BUS_ID)
-        .send(identity::Sign {
-            node_id: p,
-            payload: Voucher::digest_of(&payload).to_vec(),
-        })
-        .await
-    {
-        Ok(Ok(signature)) => signature,
-        Ok(Err(e)) => return Ok(unavailable(format!("signing the voucher: {e}"), None)),
-        Err(e) => return Ok(unavailable(format!("signing the voucher: {e}"), None)),
+    let voucher = match sign_voucher(&voucher, p).await {
+        Ok(voucher) => voucher,
+        Err(e) => return Ok(unavailable(e, None)),
     };
-    let voucher = SignedVoucher::assemble(payload, signature);
 
     let offer = DataChannelOffer {
         voucher: voucher.clone(),
@@ -191,6 +182,20 @@ async fn open_data_channel(
         admitted_until: accept.admitted_until,
         max_streams: accept.max_streams,
     }))
+}
+
+/// `voucher` signed by its principal `p` through the identity service.
+pub(crate) async fn sign_voucher(voucher: &Voucher, p: NodeId) -> Result<Vec<u8>, String> {
+    let payload = voucher.encode();
+    let signature = bus::service(identity::BUS_ID)
+        .send(identity::Sign {
+            node_id: p,
+            payload: Voucher::digest_of(&payload).to_vec(),
+        })
+        .await
+        .map_err(|e| format!("signing the voucher: {e}"))?
+        .map_err(|e| format!("signing the voucher: {e}"))?;
+    Ok(SignedVoucher::assemble(payload, signature))
 }
 
 /// What the ExeUnit does after a refusal.
@@ -229,7 +234,7 @@ impl RateLimit {
 }
 
 /// Checks 1 and 2: the voucher, and that it comes from its principal.
-fn check_voucher(bytes: &[u8], caller: &str, now: SystemTime) -> Result<Voucher, Error> {
+pub(crate) fn check_voucher(bytes: &[u8], caller: &str, now: SystemTime) -> Result<Voucher, Error> {
     let voucher =
         SignedVoucher::verify(bytes, now).map_err(|e| Error::Forbidden(format!("voucher: {e}")))?;
     if voucher.role != VoucherRole::ExeUnit {
@@ -249,7 +254,7 @@ fn check_voucher(bytes: &[u8], caller: &str, now: SystemTime) -> Result<Voucher,
 /// counterparty is one of our unlocked identities; the agreement is between
 /// principal and counterparty and approved; the activity is of that
 /// agreement and not over.
-fn check_context(
+pub(crate) fn check_context(
     voucher: &Voucher,
     identities: &[identity::IdentityInfo],
     agreement: &Agreement,
@@ -352,6 +357,8 @@ async fn data_channel_offer(
             subject_instance: voucher.subject_instance,
             record: msg.record,
             until: unix(SystemTime::now() + ADMISSION),
+            dial: false,
+            versions: vec![],
         })
         .await
         .map_err(Error::from)?

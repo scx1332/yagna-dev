@@ -12,7 +12,7 @@ use futures::future::BoxFuture;
 use futures::FutureExt;
 use sha3::{Digest, Sha3_256};
 
-use ya_data_channel::admission::{Admission, Admissions};
+use ya_data_channel::admission::{Admission, AdmissionKind, Admissions};
 use ya_data_channel::client::{
     ClientConfig, DataEndpoint, DataError, GetStream, Grant, OpenError, RangeConfig,
 };
@@ -142,6 +142,7 @@ impl Requestor {
         self.admissions
             .admit(
                 Admission {
+                    kind: AdmissionKind::Files,
                     activity_id: "activity".into(),
                     requestor: self.r,
                     provider: NodeId::from_bytes([7; 20]),

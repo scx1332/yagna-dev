@@ -12,6 +12,11 @@
 //!
 //! With `YA_DATA_CHANNEL=off` nothing here runs: the config answer says
 //! disabled, admissions are refused, and every stream is GSB.
+//!
+//! `YA_EXEUNIT_ENDPOINT` (off by default) is the other user of the
+//! admission table: ExeUnit endpoints for calls ([`super::exeunit`]). Its
+//! admissions are of their own kind; file streams from them are refused,
+//! as GSB streams are. With both switches off this module is as before.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,16 +33,19 @@ use golem_p2p::wire::codes;
 use golem_p2p::{Connection, Endpoint, Event, RecvStream, SendStream, VerifiedRecord};
 use ya_core_model::gftp as model;
 use ya_core_model::net::local::{
-    AdmitDataPeer, AdmittedDataPeer, DataChannelConfig, GetDataChannelConfig,
+    AdmitDataPeer, AdmittedDataPeer, DataChannelConfig, GetDataChannelConfig, GetPeerRecord,
+    PeerRecord, RevokeDataPeers,
 };
 use ya_core_model::net::{self, GenericNetError};
 use ya_core_model::NodeId;
-use ya_data_channel::admission::{Admission, Admissions, STREAMS_PER_ENDPOINT};
+use ya_data_channel::admission::{Admission, AdmissionKind, Admissions, STREAMS_PER_ENDPOINT};
+use ya_data_channel::exeunit::CALLS_VERSION;
 use ya_data_channel::nat;
 use ya_data_channel::proto::PREAMBLE;
 use ya_data_channel::server::{serve_admitted, BackendError, FileBackend, Limits, Server};
 use ya_service_bus::typed;
 
+use super::exeunit::{self, Link, Links};
 use super::service::{from_p2p, to_p2p};
 use crate::config::{Config, DataChannelMode, RelayUrlItem};
 
@@ -51,27 +59,57 @@ const BRIDGE_QUEUE: usize = 64;
 /// Shared by the net thread and the p2p runtime.
 pub(super) struct DataChannel {
     mode: DataChannelMode,
+    /// `YA_EXEUNIT_ENDPOINT`.
+    exeunit: bool,
     admissions: Arc<Admissions>,
+    links: Arc<Links>,
     server: Server,
 }
 
 impl DataChannel {
+    /// The file data channel (`YA_DATA_CHANNEL`).
     pub(super) fn enabled(&self) -> bool {
         self.mode != DataChannelMode::Off
+    }
+
+    /// ExeUnit endpoints (`YA_EXEUNIT_ENDPOINT`).
+    pub(super) fn exeunit_enabled(&self) -> bool {
+        self.exeunit
+    }
+
+    /// Whether endpoints can be admitted at all: then streams from them
+    /// are told from other peers' streams.
+    pub(super) fn gate_enabled(&self) -> bool {
+        self.enabled() || self.exeunit
     }
 
     pub(super) fn admissions(&self) -> &Admissions {
         &self.admissions
     }
 
+    pub(super) fn admissions_arc(&self) -> Arc<Admissions> {
+        self.admissions.clone()
+    }
+
+    pub(super) fn links(&self) -> Arc<Links> {
+        self.links.clone()
+    }
+
     /// A data channel with nothing bound or started, for tests of the
     /// transport.
     #[cfg(test)]
     pub(super) fn for_tests(mode: DataChannelMode) -> Arc<Self> {
+        Self::for_tests_with(mode, false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_tests_with(mode: DataChannelMode, exeunit: bool) -> Arc<Self> {
         let (bridge_tx, _) = mpsc::channel(1);
         Arc::new(DataChannel {
             mode,
+            exeunit,
             admissions: Arc::new(Admissions::default()),
+            links: Default::default(),
             server: Server::new(Arc::new(GftpBridge(bridge_tx)), Limits::default()),
         })
     }
@@ -85,10 +123,11 @@ pub(super) enum Route {
     Reset(VarInt),
 }
 
-/// The stream gate. With the data channel off every stream is GSB, as
-/// before (a data preamble then fails as an oversized GSB frame). With it
-/// on, data streams go to the data channel, which checks the admission,
-/// and GSB streams from admitted endpoints are reset.
+/// The stream gate. With the data channel and ExeUnit endpoints off every
+/// stream is GSB, as before (a data preamble then fails as an oversized GSB
+/// frame). With either on, data streams go to the data channel, which
+/// checks the admission (files only), and GSB streams from admitted
+/// endpoints are reset.
 pub(super) fn route(enabled: bool, prefix: &[u8; 4], is_data_peer: impl FnOnce() -> bool) -> Route {
     if !enabled {
         Route::Gsb
@@ -125,20 +164,30 @@ pub(super) async fn serve(
 
 /// Creates the data channel state and, when it is on, binds
 /// `AdmitDataPeer` and starts the gftp bridge, the sweeper and the peer
-/// watcher. Called on the net thread.
+/// watcher; with ExeUnit endpoints on, also `RevokeDataPeers` and
+/// `GetPeerRecord`. Called on the net thread.
 pub(super) fn start(config: &Arc<Config>, rt: &Handle, ep: &Endpoint) -> Arc<DataChannel> {
     let mode = config.data_channel;
     let (bridge_tx, bridge_rx) = mpsc::channel(BRIDGE_QUEUE);
     let data = Arc::new(DataChannel {
         mode,
+        exeunit: config.exeunit_endpoint.is_on(),
         admissions: Arc::new(Admissions::default()),
+        links: Default::default(),
         server: Server::new(Arc::new(GftpBridge(bridge_tx)), Limits::default()),
     });
     bind_config(config.clone());
     if data.enabled() {
         log::info!("Data channel enabled ({mode:?})");
-        bind_admit(rt.clone(), ep.clone(), data.clone());
         tokio::task::spawn_local(serve_bridge(bridge_rx));
+    }
+    if data.exeunit_enabled() {
+        log::info!("ExeUnit endpoints enabled");
+        bind_revoke(rt.clone(), ep.clone(), data.clone());
+        bind_peer_record(ep.clone());
+    }
+    if data.gate_enabled() {
+        bind_admit(rt.clone(), ep.clone(), data.clone());
         rt.spawn(sweep(ep.clone(), data.clone()));
         rt.spawn(watch_peers(ep.clone(), data.clone()));
     }
@@ -163,12 +212,23 @@ pub(super) fn config_answer(config: &Config) -> Result<DataChannelConfig, Generi
         relay_ca_pem: None,
         transport: "auto".into(),
         versions: Vec::new(),
+        exeunit_endpoint: false,
     };
+    let files = config.data_channel != DataChannelMode::Off;
+    if !files && !config.exeunit_endpoint.is_on() {
+        return Ok(disabled);
+    }
     let transport = match config.data_channel {
-        DataChannelMode::Off => return Ok(disabled),
-        DataChannelMode::On => "auto",
         DataChannelMode::RelayOnly => "relay-only",
+        DataChannelMode::On | DataChannelMode::Off => "auto",
     };
+    let mut versions = Vec::new();
+    if files {
+        versions.extend_from_slice(ya_data_channel::VERSIONS);
+    }
+    if config.exeunit_endpoint.is_on() {
+        versions.push(CALLS_VERSION);
+    }
     // The ExeUnit may not share our filesystem: the CA goes as text.
     let relay_ca_pem =
         match &config.relay_ca {
@@ -178,11 +238,12 @@ pub(super) fn config_answer(config: &Config) -> Result<DataChannelConfig, Generi
             None => None,
         };
     Ok(DataChannelConfig {
-        enabled: true,
+        enabled: files,
         relay_urls: relay_items(&config.relay_urls),
         relay_ca_pem,
         transport: transport.into(),
-        versions: ya_data_channel::VERSIONS.to_vec(),
+        versions,
+        exeunit_endpoint: config.exeunit_endpoint.is_on(),
     })
 }
 
@@ -197,11 +258,33 @@ fn unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
+/// The one kind of use `msg` asks for, if it may be admitted here: calls
+/// for an endpoint that speaks [`CALLS_VERSION`] and nothing else, files
+/// for the others.
+pub(super) fn kind_of(
+    msg: &AdmitDataPeer,
+    files: bool,
+    exeunit: bool,
+) -> Result<AdmissionKind, String> {
+    let calls = msg.versions.contains(&CALLS_VERSION);
+    if calls && msg.versions.iter().any(|v| *v != CALLS_VERSION) {
+        return Err("one endpoint is admitted for one kind of use".into());
+    }
+    match calls {
+        true if exeunit => Ok(AdmissionKind::ExeUnit),
+        true => Err("ExeUnit endpoints disabled".into()),
+        false if msg.dial => Err("only ExeUnit endpoints are dialed".into()),
+        false if files => Ok(AdmissionKind::Files),
+        false => Err("data channel disabled".into()),
+    }
+}
+
 /// Checks `record` against what the voucher said and admits it. Returns the
 /// admission, the endpoints it evicted and the admitted endpoint's record.
 pub(super) fn admit(
     admissions: &Admissions,
     msg: &AdmitDataPeer,
+    kind: AdmissionKind,
     now: SystemTime,
 ) -> Result<(Arc<Admission>, Vec<EndpointId>, VerifiedRecord), String> {
     let record = VerifiedRecord::verify_at(&msg.record, now).map_err(|e| e.to_string())?;
@@ -220,6 +303,7 @@ pub(super) fn admit(
     let (admission, evicted) = admissions
         .admit(
             Admission {
+                kind,
                 activity_id: msg.activity_id.clone(),
                 requestor: to_p2p(msg.requestor_id),
                 provider: to_p2p(msg.provider_id),
@@ -235,13 +319,15 @@ pub(super) fn admit(
 }
 
 /// Requestor side, called by the activity service after it checked an
-/// offer.
+/// offer, or an ExeUnit endpoint in the `Create` answer.
 fn bind_admit(rt: Handle, ep: Endpoint, data: Arc<DataChannel>) {
     let _ = typed::bind(net::local::BUS_ID, move |msg: AdmitDataPeer| {
-        let result = admit(&data.admissions, &msg, SystemTime::now());
-        let (rt, ep) = (rt.clone(), ep.clone());
+        let result = kind_of(&msg, data.enabled(), data.exeunit_enabled()).and_then(|kind| {
+            admit(&data.admissions, &msg, kind, SystemTime::now()).map(|a| (kind, a))
+        });
+        let (rt, ep, data) = (rt.clone(), ep.clone(), data.clone());
         async move {
-            let (admission, evicted, peer) = result.map_err(|e| {
+            let (kind, (admission, evicted, peer)) = result.map_err(|e| {
                 log::info!(
                     "Data channel: endpoint of {} (activity {}) not admitted: {e}",
                     msg.subject,
@@ -249,6 +335,11 @@ fn bind_admit(rt: Handle, ep: Endpoint, data: Arc<DataChannel>) {
                 );
                 GenericNetError(e)
             })?;
+            if kind == AdmissionKind::ExeUnit {
+                return Ok(admit_exeunit(
+                    &rt, ep, &data, &msg, admission, evicted, peer,
+                ));
+            }
             log::info!(
                 "Data channel: admitted endpoint {} of {} for activity {} until {}",
                 admission.endpoint.fmt_short(),
@@ -283,6 +374,81 @@ fn bind_admit(rt: Handle, ep: Endpoint, data: Arc<DataChannel>) {
     });
 }
 
+/// An ExeUnit endpoint was admitted: we dial it (so a requestor behind a
+/// NAT sends first, and nothing needs opening), from the background.
+fn admit_exeunit(
+    rt: &Handle,
+    ep: Endpoint,
+    data: &Arc<DataChannel>,
+    msg: &AdmitDataPeer,
+    admission: Arc<Admission>,
+    evicted: Vec<EndpointId>,
+    peer: VerifiedRecord,
+) -> AdmittedDataPeer {
+    log::info!(
+        "ExeUnit endpoint {} of {} admitted for activity {}",
+        admission.endpoint.fmt_short(),
+        msg.subject,
+        msg.activity_id,
+    );
+    let link = Link::new(
+        msg.activity_id.clone(),
+        msg.requestor_id,
+        msg.provider_id,
+        admission.subject,
+        admission.endpoint,
+        peer.instance_id(),
+    );
+    let record = ep.local_record().to_bytes().to_vec();
+    if msg.dial {
+        data.links.insert(link.clone());
+        let (admissions, links) = (data.admissions.clone(), data.links.clone());
+        rt.spawn(async move {
+            // E is not in the directory: the dial resolves it from here.
+            ep.record_store().insert(&peer);
+            if !evicted.is_empty() {
+                links.remove_endpoints(&evicted);
+                close_endpoints(&ep, &evicted);
+            }
+            exeunit::keep_connected(ep, admissions, links, link).await;
+        });
+    }
+    AdmittedDataPeer {
+        record,
+        max_streams: 0,
+        until: unix(admission.until),
+    }
+}
+
+/// Requestor side, after the activity was destroyed.
+fn bind_revoke(rt: Handle, ep: Endpoint, data: Arc<DataChannel>) {
+    let _ = typed::bind(net::local::BUS_ID, move |msg: RevokeDataPeers| {
+        let removed = data.admissions.revoke_activity(&msg.activity_id);
+        let had_link = data.links.revoke(&msg.activity_id);
+        if !removed.is_empty() || had_link {
+            log::info!(
+                "Data channel: endpoints of activity {} revoked",
+                msg.activity_id
+            );
+            let ep = ep.clone();
+            rt.spawn(async move { close_endpoints(&ep, &removed) });
+        }
+        futures::future::ok(())
+    });
+}
+
+/// Provider side: the requestor's record, for the ExeUnit that opens its
+/// NAT toward it. The store has it from the requestor's connection.
+fn bind_peer_record(ep: Endpoint) {
+    let _ = typed::bind(net::local::BUS_ID, move |msg: GetPeerRecord| {
+        let record = ep
+            .record_store()
+            .resolve(&to_p2p(msg.node))
+            .map(|r| PeerRecord(r.to_bytes().to_vec()));
+        futures::future::ok(record)
+    });
+}
+
 fn close_endpoints(ep: &Endpoint, eps: &[EndpointId]) {
     for conn in ep.connections() {
         if eps.contains(&conn.remote_endpoint_id()) {
@@ -305,6 +471,7 @@ async fn sweep(ep: Endpoint, data: Arc<DataChannel>) {
         let removed = data.admissions.sweep(now);
         if !removed.is_empty() {
             log::info!("Data channel: {} admissions expired", removed.len());
+            data.links.remove_endpoints(&removed);
             close_endpoints(&ep, &removed);
         }
     }
@@ -334,6 +501,7 @@ async fn watch_peers(ep: Endpoint, data: Arc<DataChannel>) {
                 record.identities()
             );
             data.admissions.remove(&endpoint);
+            data.links.remove_endpoints(&[endpoint]);
             close_endpoints(&ep, &[endpoint]);
         }
     }
@@ -502,7 +670,66 @@ mod tests {
         let config = Config::from_env().unwrap();
         let answer = config_answer(&config).unwrap();
         assert!(!answer.enabled);
+        assert!(!answer.exeunit_endpoint);
         assert!(answer.relay_urls.is_empty());
+    }
+
+    #[test]
+    fn config_of_exeunit_endpoints() {
+        use structopt::StructOpt;
+        let config = |args: &[&str]| {
+            let args = [&["", "--relay-urls", "https://a.example"], args].concat();
+            config_answer(&Config::from_iter_safe(args).unwrap()).unwrap()
+        };
+        // ExeUnit endpoints alone: relays, no files.
+        let answer = config(&["--exeunit-endpoint", "on"]);
+        assert!(!answer.enabled && answer.exeunit_endpoint);
+        assert_eq!(answer.versions, vec![CALLS_VERSION]);
+        assert_eq!(answer.relay_urls.len(), 1);
+        let answer = config(&["--exeunit-endpoint", "on", "--data-channel", "on"]);
+        assert!(answer.enabled && answer.exeunit_endpoint);
+        assert_eq!(answer.versions, vec![1, CALLS_VERSION]);
+        let answer = config(&["--data-channel", "on"]);
+        assert!(answer.enabled && !answer.exeunit_endpoint);
+        assert_eq!(answer.versions, vec![1]);
+    }
+
+    #[test]
+    fn admission_kinds() {
+        let msg = |versions: Vec<u16>, dial| AdmitDataPeer {
+            activity_id: "a".into(),
+            requestor_id: NodeId::from([1u8; 20]),
+            provider_id: NodeId::from([2u8; 20]),
+            subject: NodeId::from([3u8; 20]),
+            subject_endpoint: [0; 32],
+            subject_instance: [0; 16],
+            record: vec![],
+            until: 0,
+            dial,
+            versions,
+        };
+        use AdmissionKind::*;
+        // (versions, dial, files on, ExeUnit endpoints on) -> kind
+        type Case = (Vec<u16>, bool, bool, bool, Option<AdmissionKind>);
+        let cases: [Case; 9] = [
+            (vec![], false, true, false, Some(Files)),
+            (vec![1], false, true, true, Some(Files)),
+            (vec![], false, false, true, None),
+            (vec![], true, true, true, None),
+            (vec![2], true, false, true, Some(ExeUnit)),
+            (vec![2], false, true, true, Some(ExeUnit)),
+            (vec![2], true, true, false, None),
+            (vec![1, 2], true, true, true, None),
+            (vec![2], true, false, false, None),
+        ];
+        for (versions, dial, files, exeunit, kind) in cases {
+            let m = msg(versions.clone(), dial);
+            assert_eq!(
+                kind_of(&m, files, exeunit).ok(),
+                kind,
+                "{versions:?} {dial} {files} {exeunit}"
+            );
+        }
     }
 
     #[test]
@@ -552,14 +779,16 @@ mod tests {
             subject_instance: local.instance_id(),
             record: record.clone(),
             until: unix(SystemTime::now()) + 600,
+            dial: false,
+            versions: vec![],
         };
         let admissions = Admissions::default();
-        admit(&admissions, &msg, SystemTime::now()).unwrap();
+        admit(&admissions, &msg, AdmissionKind::Files, SystemTime::now()).unwrap();
         assert!(admissions.is_data_peer(&local.endpoint_id()));
 
         let refused = |m: AdmitDataPeer| {
             let t = Admissions::default();
-            assert!(admit(&t, &m, SystemTime::now()).is_err());
+            assert!(admit(&t, &m, AdmissionKind::Files, SystemTime::now()).is_err());
             assert!(t.is_empty());
         };
         refused(AdmitDataPeer {

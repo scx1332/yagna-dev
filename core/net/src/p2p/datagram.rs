@@ -358,7 +358,7 @@ async fn read(
     let mut batch = vec![Bytes::new(); READ_BATCH];
     while let Ok(n) = conn.iroh_connection().read_many_datagrams(&mut batch).await {
         let data_peer =
-            data.enabled() && data.admissions().is_data_peer(&conn.remote_endpoint_id());
+            data.gate_enabled() && data.admissions().is_data_peer(&conn.remote_endpoint_id());
         dg.deliver(&table, &mut batch[..n], data_peer);
     }
     dg.forget(conn.stable_id(), &table);

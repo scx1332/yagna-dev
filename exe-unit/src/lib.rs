@@ -30,6 +30,8 @@ pub mod agreement;
 #[cfg(feature = "sgx")]
 pub mod crypto;
 mod data_channel;
+#[cfg(not(feature = "sgx"))]
+mod endpoint;
 pub mod error;
 mod handlers;
 pub mod logger;
@@ -320,6 +322,7 @@ pub struct ExeUnitConfig {
 // Mut is necessary in case of sgx compilation :(((((
 #[allow(unused_mut)]
 pub async fn exe_unit(mut config: ExeUnitConfig) -> anyhow::Result<Addr<ExeUnit<RuntimeProcess>>> {
+    let started = std::time::Instant::now();
     let args = config.args;
     if !args.agreement.exists() {
         bail!(
@@ -370,6 +373,19 @@ pub async fn exe_unit(mut config: ExeUnitConfig) -> anyhow::Result<Addr<ExeUnit<
     log::info!("Manifest-enabled features: {:?}", manifest_ctx.features());
     log::info!("User-provided payload: {:?}", agreement.task_package);
 
+    // Not in SGX builds: there the requestor's calls are encrypted for the
+    // provider's yagna.
+    #[cfg(not(feature = "sgx"))]
+    let endpoint = endpoint::ExeUnitEndpoint::start(
+        config.service_id.clone(),
+        config.report_url.clone(),
+        agreement.inner.requestor_id().ok(),
+        agreement.inner.provider_id().ok(),
+        started,
+    );
+    #[cfg(feature = "sgx")]
+    let _ = started;
+
     let ctx = ExeUnitContext {
         supervise: Supervision {
             hardware: config.supervise.hardware,
@@ -384,6 +400,8 @@ pub async fn exe_unit(mut config: ExeUnitConfig) -> anyhow::Result<Addr<ExeUnit<
         runtime_args: config.runtime_args,
         acl,
         credentials: None,
+        #[cfg(not(feature = "sgx"))]
+        endpoint,
         #[cfg(feature = "sgx")]
         crypto: init_crypto(
             config.sec_key.replace("<hidden>".into()),
@@ -393,16 +411,27 @@ pub async fn exe_unit(mut config: ExeUnitConfig) -> anyhow::Result<Addr<ExeUnit<
 
     log::debug!("ExeUnitContext args: {:?}", ctx);
 
+    #[cfg(not(feature = "sgx"))]
+    let calls_endpoint = ctx
+        .endpoint
+        .as_ref()
+        .map(|e| e.registered())
+        .unwrap_or_default();
+    #[cfg(feature = "sgx")]
+    let calls_endpoint = Default::default();
     let data_channel = DataChannel::start(
         ctx.activity_id.clone(),
         ctx.report_url.clone(),
         ctx.agreement.inner.requestor_id().ok(),
+        calls_endpoint,
     );
     let mut transfer_ctx = TransferServiceContext::from(&ctx);
     transfer_ctx.gftp_data_path = data_channel
         .clone()
         .map(|channel| Rc::new(channel) as Rc<dyn GftpDataPath>);
 
+    #[cfg(not(feature = "sgx"))]
+    let calls_endpoint = ctx.endpoint.clone();
     let counters = service::counters::build(&ctx, Some(1000), ctx.supervise.hardware).start();
     let transfers = TransferService::new(transfer_ctx).start();
     let runtime = RuntimeProcess::new(&ctx, config.binary).start();
@@ -413,6 +442,12 @@ pub async fn exe_unit(mut config: ExeUnitConfig) -> anyhow::Result<Addr<ExeUnit<
     if let Some(channel) = data_channel {
         exe_unit
             .send(Register(DataChannelService(channel).start()))
+            .await?;
+    }
+    #[cfg(not(feature = "sgx"))]
+    if let Some(endpoint) = calls_endpoint {
+        exe_unit
+            .send(Register(endpoint::EndpointService(endpoint).start()))
             .await?;
     }
 

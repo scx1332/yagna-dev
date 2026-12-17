@@ -34,6 +34,7 @@ use ya_service_bus::{
 
 use super::data::{self, DataChannel};
 use super::datagram::Datagrams;
+use super::exeunit;
 use super::neighbours::{self, Neighbourhood};
 use super::signer::{self, GsbSigner};
 use super::transport::{self, Incoming, Push, PushQueue, Reply};
@@ -165,6 +166,8 @@ impl P2pNet {
     }
 
     /// Starts a call to a remote node; the reply chunks come on the receiver.
+    /// An allowlisted call of an activity whose ExeUnit has an endpoint
+    /// admitted goes there when it can ([`exeunit::call`]).
     fn call_remote(
         &self,
         from: NodeId,
@@ -173,16 +176,36 @@ impl P2pNet {
         msg: &[u8],
     ) -> mpsc::Receiver<Reply> {
         let (tx, rx) = mpsc::channel(16);
+        let data = &self.inner.data;
+        let activity = data
+            .exeunit_enabled()
+            .then(|| exeunit::call_activity(&address, to))
+            .flatten()
+            .filter(|activity_id| data.links().get(activity_id).is_some());
         match encode_request(from, address, msg, false) {
-            Ok(request) => {
-                self.inner.rt.spawn(transport::call(
-                    self.endpoint(),
-                    from,
-                    to,
-                    request,
-                    Some(tx),
-                ));
-            }
+            Ok(request) => match activity {
+                Some(activity_id) => {
+                    self.inner.rt.spawn(exeunit::call(
+                        self.endpoint(),
+                        data.admissions_arc(),
+                        data.links(),
+                        activity_id,
+                        from,
+                        to,
+                        request,
+                        tx,
+                    ));
+                }
+                None => {
+                    self.inner.rt.spawn(transport::call(
+                        self.endpoint(),
+                        from,
+                        to,
+                        request,
+                        Some(tx),
+                    ));
+                }
+            },
             Err(e) => {
                 let _ = tx.try_send(Err(e));
             }
