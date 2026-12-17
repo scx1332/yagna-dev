@@ -12,6 +12,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use actix::prelude::*;
@@ -23,7 +24,9 @@ use ya_core_model::activity::local::{RegisterEndpoint, RegisterEndpointResult};
 use ya_core_model::net;
 use ya_core_model::net::local::GetDataChannelConfig;
 use ya_data_channel::client::{ClientConfig, DataEndpoint};
-use ya_data_channel::exeunit::{dispatch_local, CallScope, CallServer, Limits, CALLS_VERSION};
+use ya_data_channel::exeunit::{
+    dispatch_local, CallScope, CallServer, CallStats, Limits, CALLS_VERSION,
+};
 use ya_data_channel::golem_p2p::TransportMode;
 use ya_service_bus::{typed as bus, RpcEndpoint};
 
@@ -43,6 +46,7 @@ fn to_p2p(id: NodeId) -> ya_data_channel::NodeId {
 }
 
 type Slot = Rc<RefCell<Option<Rc<DataEndpoint>>>>;
+type Stats = Rc<RefCell<Option<Arc<CallStats>>>>;
 
 /// The endpoint, from its start to the `Initialized` report and after.
 #[derive(Clone)]
@@ -54,6 +58,8 @@ pub struct ExeUnitEndpoint {
     registration: Rc<RefCell<Option<String>>>,
     /// Set once registered: the stage 1 data channel then stays off.
     registered: Rc<Cell<bool>>,
+    /// The calls served, logged at shutdown.
+    stats: Stats,
 }
 
 impl ExeUnitEndpoint {
@@ -73,10 +79,18 @@ impl ExeUnitEndpoint {
             return None;
         }
         let endpoint = Slot::default();
+        let stats = Stats::default();
         let deadline = tokio::time::Instant::from_std(started + DEADLINE);
-        let slot = endpoint.clone();
+        let (slot, served) = (endpoint.clone(), stats.clone());
         let setup = async move {
-            let setup = set_up(activity_id, report_url, requestor, provider, slot.clone());
+            let setup = set_up(
+                activity_id,
+                report_url,
+                requestor,
+                provider,
+                slot.clone(),
+                served,
+            );
             let reason = match tokio::time::timeout_at(deadline, setup).await {
                 Ok(Ok(registration)) => {
                     log::info!("ExeUnit endpoint registered");
@@ -97,6 +111,7 @@ impl ExeUnitEndpoint {
             endpoint,
             registration: Default::default(),
             registered: Default::default(),
+            stats,
         })
     }
 
@@ -140,6 +155,9 @@ impl ExeUnitEndpoint {
 
     async fn close(&self) {
         close(&self.endpoint).await;
+        if let Some(stats) = self.stats.borrow().as_ref() {
+            log::info!("ExeUnit endpoint closed; requestor calls {stats}");
+        }
     }
 }
 
@@ -158,6 +176,7 @@ async fn set_up(
     requestor: NodeId,
     provider: NodeId,
     slot: Slot,
+    stats: Stats,
 ) -> Result<String, String> {
     let config = match bus::service(net::local::BUS_ID)
         .send(GetDataChannelConfig {})
@@ -180,6 +199,7 @@ async fn set_up(
         activity_id: activity_id.clone(),
     };
     let (server, calls) = CallServer::new(scope, Limits::default());
+    *stats.borrow_mut() = Some(server.stats());
     // On this (the actix) thread: the handlers of the calls are bound here.
     tokio::task::spawn_local(dispatch_local(calls));
     let transport = match config.transport.as_str() {

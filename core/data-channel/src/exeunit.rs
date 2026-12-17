@@ -180,6 +180,19 @@ impl CallStats {
     }
 }
 
+impl std::fmt::Display for CallStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        write!(
+            f,
+            "dispatched {}, refused {}, failed {}",
+            n(&self.dispatched),
+            n(&self.refused),
+            n(&self.failed)
+        )
+    }
+}
+
 /// How a call stream ended, so its owner closes it accordingly.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {

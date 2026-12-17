@@ -144,6 +144,20 @@ pub(super) struct CallCounters {
     pub(super) old_path: AtomicU64,
 }
 
+impl std::fmt::Display for CallCounters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        write!(
+            f,
+            "direct {}, fallback {}, failed {}, old path {}",
+            n(&self.direct),
+            n(&self.fallback),
+            n(&self.failed),
+            n(&self.old_path)
+        )
+    }
+}
+
 /// The links, by activity. Shared by the net thread and the p2p runtime.
 #[derive(Default)]
 pub(super) struct Links {
@@ -296,9 +310,10 @@ pub(super) async fn keep_connected(
     }
     link.set_conn(None);
     links.remove_link(&link);
-    log::debug!(
-        "Net: no longer dialing the ExeUnit of activity {}",
-        link.activity_id
+    log::info!(
+        "Net: no longer dialing the ExeUnit of activity {}; calls of all ExeUnit endpoints so far: {}",
+        link.activity_id,
+        links.counters
     );
 }
 
