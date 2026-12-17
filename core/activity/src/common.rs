@@ -161,6 +161,23 @@ pub(crate) fn agreement_provider_service(
         .service(activity::BUS_ID))
 }
 
+/// The ExeUnit of `activity_id`, which runs at the agreement's provider.
+/// (The provider's activity service, [`agreement_provider_service`], serves
+/// create, destroy, state and usage only.)
+pub(crate) fn agreement_exeunit_service(
+    id: &Identity,
+    agreement: &Agreement,
+    activity_id: &str,
+) -> Endpoint {
+    exeunit_service(id.identity, *agreement.provider_id(), activity_id)
+}
+
+fn exeunit_service(requestor: NodeId, provider: NodeId, activity_id: &str) -> Endpoint {
+    ya_net::from(requestor)
+        .to(provider)
+        .service(&activity::exeunit::bus_id(activity_id))
+}
+
 pub(crate) async fn get_persisted_usage(
     db: &DbExecutor,
     activity_id: &str,
@@ -311,6 +328,25 @@ pub(crate) fn is_responsive(state: ActivityState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `GetRunningCommand` is served by the ExeUnit, not by the provider's
+    /// activity service.
+    #[test]
+    fn exeunit_service_addresses_the_exeunit_of_the_activity() {
+        let requestor: NodeId = "0x1111111111111111111111111111111111111111"
+            .parse()
+            .unwrap();
+        let provider: NodeId = "0x2222222222222222222222222222222222222222"
+            .parse()
+            .unwrap();
+
+        let endpoint = exeunit_service(requestor, provider, "activity-1");
+
+        assert_eq!(
+            endpoint.addr(),
+            format!("/from/{requestor}/to/{provider}/exeunit/activity-1")
+        );
+    }
 
     #[test]
     fn activity_id_decodes_to_32_random_bytes() {

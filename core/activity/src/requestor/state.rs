@@ -29,7 +29,7 @@ async fn get_running_command(
         timeout: query.timeout,
     };
 
-    let cmd = agreement_provider_service(&id, &agreement)?
+    let cmd = agreement_exeunit_service(&id, &agreement, &path.activity_id)
         .send(msg)
         .timeout(timeout_margin(query.timeout)?)
         .await???;
