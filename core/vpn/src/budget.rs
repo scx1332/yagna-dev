@@ -21,10 +21,10 @@ use tokio::sync::Notify;
 
 use crate::stack::Connection;
 
-/// The budget per peer in bytes; 0 turns it off (connections then get send
-/// buffers of [`OFF_SEND_BUFFER`]). With a budget, a connection's send buffer
-/// is as large as the budget.
-pub const BUDGET_ENV: &str = "YA_VPN_PEER_SEND_BUDGET";
+/// The budget per peer in bytes, unless
+/// [`crate::settings::SEND_BUDGET_ENV`] sets another; 0 turns it off
+/// (connections then get send buffers of [`OFF_SEND_BUFFER`]). With a budget,
+/// a connection's send buffer is as large as the budget.
 pub const DEFAULT_BUDGET: usize = 400 * 1024;
 
 /// The send buffer of a connection when the budget is off.
@@ -36,17 +36,6 @@ pub const FLOOR: usize = 4 * 1024;
 
 /// A waiting writer looks again after this long, also when nothing woke it.
 pub const TICK: Duration = Duration::from_millis(250);
-
-/// [`BUDGET_ENV`], else [`DEFAULT_BUDGET`].
-pub fn from_env() -> usize {
-    match std::env::var(BUDGET_ENV) {
-        Ok(v) => v.trim().parse().unwrap_or_else(|_| {
-            log::warn!("{BUDGET_ENV}={v} is not a number of bytes, using {DEFAULT_BUDGET}");
-            DEFAULT_BUDGET
-        }),
-        Err(_) => DEFAULT_BUDGET,
-    }
-}
 
 /// What each of `active` connections may hold in its send buffer.
 pub fn share(budget: usize, active: usize) -> usize {
@@ -87,10 +76,6 @@ impl SendBudgets {
             peers: Default::default(),
             waiting: 0,
         }
-    }
-
-    pub fn budget(&self) -> usize {
-        self.budget
     }
 
     pub fn is_on(&self) -> bool {

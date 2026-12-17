@@ -4,6 +4,7 @@ mod message;
 mod network;
 mod requestor;
 mod service;
+mod settings;
 mod stack;
 
 pub use self::service::VpnService;

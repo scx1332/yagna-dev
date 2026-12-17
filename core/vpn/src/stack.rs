@@ -24,7 +24,7 @@ use std::time::Duration;
 use rand::Rng;
 use smoltcp::iface::{Config, Interface, Route, SocketHandle, SocketSet};
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
-use smoltcp::socket::tcp::{self, CongestionControl, State};
+use smoltcp::socket::tcp::{self, State};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{
     ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol, HardwareAddress,
@@ -37,27 +37,13 @@ use tokio::time::Instant;
 
 use ya_utils_networking::vpn::Error;
 
+use crate::settings::TcpSettings;
 use crate::Result;
 
 /// The interface's MTU, the Ethernet header included.
 pub const MTU: usize = 1400;
 /// A connect not answered in this long fails.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// A connection that has heard nothing from the VM for this long is
-/// aborted (with data to send, or between keep-alives).
-pub const TCP_TIMEOUT: Duration = Duration::from_secs(120);
-/// An idle connection checks that the VM is still there this often.
-pub const TCP_KEEP_ALIVE: Duration = Duration::from_secs(30);
-/// How long an ACK may wait for data to go out with it.
-pub const TCP_ACK_DELAY: Duration = Duration::from_millis(40);
-
-/// The receive buffer of each TCP connection in bytes. While the websocket
-/// of a connection is behind, what the VM sends waits here: once it is
-/// full, the TCP window is closed.
-pub const RX_BUFFER_ENV: &str = "YA_VPN_TCP_RX_BUFFER";
-pub const DEFAULT_RX_BUFFER: usize = 200 * 1024;
-/// The largest receive buffer smoltcp takes (its window scale).
-const MAX_RX_BUFFER: usize = 1 << 30;
 
 /// The local ports of connections are chosen at random from this one up.
 const FIRST_PORT: u16 = 1000;
@@ -65,34 +51,6 @@ const FIRST_PORT: u16 = 1000;
 /// A delay of 0 right after a poll (smoltcp should have done all it could)
 /// is taken as this one: the stack is not polled in a loop.
 const MIN_POLL_DELAY: Duration = Duration::from_millis(1);
-
-/// [`RX_BUFFER_ENV`], else [`DEFAULT_RX_BUFFER`].
-pub fn rx_buffer_from_env() -> usize {
-    rx_buffer(std::env::var(RX_BUFFER_ENV).ok().as_deref())
-}
-
-fn rx_buffer(value: Option<&str>) -> usize {
-    let Some(v) = value else {
-        return DEFAULT_RX_BUFFER;
-    };
-    match v.trim().parse() {
-        Ok(n) if (1..=MAX_RX_BUFFER).contains(&n) => n,
-        _ => {
-            log::warn!(
-                "{RX_BUFFER_ENV}={v} is not a number of bytes from 1 to {MAX_RX_BUFFER}, \
-                 using {DEFAULT_RX_BUFFER}"
-            );
-            DEFAULT_RX_BUFFER
-        }
-    }
-}
-
-/// The buffers of a new TCP connection, in bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TcpConfig {
-    pub rx_buffer: usize,
-    pub tx_buffer: usize,
-}
 
 /// The endpoints of a TCP connection: the requestor's and the VM's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -149,7 +107,7 @@ struct Inner {
     /// The local ports of the connections in the stack.
     ports: BTreeSet<u16>,
     next_id: u64,
-    tcp: TcpConfig,
+    tcp: TcpSettings,
     /// smoltcp's time is counted from here.
     epoch: Instant,
     egress: Option<UnboundedReceiver<Frame>>,
@@ -195,7 +153,7 @@ impl Stack {
         mac: EthernetAddress,
         address: IpCidr,
         route: Route,
-        tcp: TcpConfig,
+        tcp: TcpSettings,
     ) -> Result<Self> {
         let (tx, rx) = unbounded_channel();
         let mut device = Device {
@@ -237,7 +195,7 @@ impl Stack {
         Ok(stack)
     }
 
-    pub fn tcp_config(&self) -> TcpConfig {
+    pub fn tcp_settings(&self) -> TcpSettings {
         self.inner.borrow().tcp
     }
 
@@ -579,19 +537,19 @@ impl Drop for Inner {
     }
 }
 
-/// A TCP socket as the VPN uses it: smoltcp's congestion control off, no
-/// Nagle, ACKs delayed by [`TCP_ACK_DELAY`], and the liveness settings of the
-/// stack before (the timeout and keep-alive).
-fn new_socket(config: &TcpConfig) -> tcp::Socket<'static> {
+/// A TCP socket as the VPN uses it, made as `settings` say; by default:
+/// smoltcp's congestion control off, no Nagle, ACKs delayed by 40 ms, and
+/// the liveness settings of the stack before (the timeout and keep-alive).
+fn new_socket(settings: &TcpSettings) -> tcp::Socket<'static> {
     let mut socket = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0; config.rx_buffer]),
-        tcp::SocketBuffer::new(vec![0; config.tx_buffer]),
+        tcp::SocketBuffer::new(vec![0; settings.rx_buffer]),
+        tcp::SocketBuffer::new(vec![0; settings.send_buffer()]),
     );
-    socket.set_congestion_control(CongestionControl::None);
-    socket.set_nagle_enabled(false);
-    socket.set_ack_delay(Some(TCP_ACK_DELAY.into()));
-    socket.set_timeout(Some(TCP_TIMEOUT.into()));
-    socket.set_keep_alive(Some(TCP_KEEP_ALIVE.into()));
+    socket.set_congestion_control(settings.algo.into());
+    socket.set_nagle_enabled(settings.nagle);
+    socket.set_ack_delay(settings.ack_delay.map(Into::into));
+    socket.set_timeout(settings.timeout.map(Into::into));
+    socket.set_keep_alive(settings.keep_alive.map(Into::into));
     socket
 }
 
@@ -769,20 +727,6 @@ impl Stack {
 mod tests {
     use super::*;
 
-    #[test]
-    fn rx_buffer_override() {
-        assert_eq!(DEFAULT_RX_BUFFER, 204800);
-        assert_eq!(rx_buffer(None), DEFAULT_RX_BUFFER);
-        assert_eq!(rx_buffer(Some("65536")), 65536);
-        assert_eq!(rx_buffer(Some(" 1048576\n")), 1048576);
-        assert_eq!(rx_buffer(Some("1 MiB")), DEFAULT_RX_BUFFER);
-        assert_eq!(rx_buffer(Some("0")), DEFAULT_RX_BUFFER);
-        assert_eq!(
-            rx_buffer(Some(&(MAX_RX_BUFFER + 1).to_string())),
-            DEFAULT_RX_BUFFER
-        );
-    }
-
     /// The limits smoltcp 0.14 fixes at build time: a neighbour per provider
     /// of a VPN of several hundred, the addresses `AddAddress` can add, and
     /// the route to the VPN network.
@@ -802,9 +746,10 @@ mod tests {
             preferred_until: None,
             expires_at: None,
         };
-        let tcp = TcpConfig {
+        let tcp = TcpSettings {
             rx_buffer: 1024,
-            tx_buffer: 1024,
+            send_budget: 1024,
+            ..Default::default()
         };
         let stack = Stack::new(
             EthernetAddress([0xA0, 0x13, 10, 0, 0, 1]),

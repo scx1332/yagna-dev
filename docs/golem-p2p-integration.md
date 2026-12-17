@@ -63,7 +63,8 @@ Taken on 2026-12-16:
    VPN is for, control traffic and moderate streams of output, not heavy
    downloads. VPN traffic stays Ethernet frames through the tunnel. The
    ExeUnit's outbound proxy keeps `ya-relay-stack` for now, and so does the
-   old ya-relay backend.
+   old ya-relay backend. Every setting has an environment variable, listed
+   under Status.
 
 ## What the first release contains
 
@@ -205,9 +206,9 @@ Placeholders that later stages replace:
   `YA_NET_VPN_DATAGRAM_LIMIT` caps the frame size for tests. Counters (sent,
   dropped, stream fallbacks, ICMP, binds) are logged at info level when a
   push stream ends.
-* One TCP send budget per VPN peer, `YA_VPN_PEER_SEND_BUDGET` in bytes,
-  default 400 KiB, `0` for the behaviour before (128 KiB per connection, no
-  limit together). The requestor's TCP stack runs without congestion control,
+* One TCP send budget per VPN peer, `REQUESTOR_SHARED_SEND_TCP_STACK_SIZE`
+  in bytes, default 400 KiB, `0` for the behaviour before (128 KiB per
+  connection, no limit together). The requestor's TCP stack runs without congestion control,
   and all connections to a peer share the 1024-push queue above, so their send
   buffers are limited together: with `n` active connections each may hold
   `max(4 KiB, budget / n)` bytes not sent or not acknowledged; a writer over
@@ -220,15 +221,36 @@ Placeholders that later stages replace:
   covered: the provider's side (its queue still drops pushes in parallel
   downloads). A push queue logs its counters (queued, dropped, sent, lost)
   at info level when its stream ends, and every 10 s while it drops.
-* The requestor's TCP stack is smoltcp 0.14.0 (decision 7). A connection's
-  receive buffer is `YA_VPN_TCP_RX_BUFFER` bytes, default 200 KiB; what the
-  VM sends waits there while the websocket is behind, and the TCP window
-  closes. The stack is polled when a frame arrives, when the application
-  writes, reads or closes, and when smoltcp's next timer is due. The
-  `YA_NET_TCP_*` and `YA_NET_STACK_POLL_*` variables no longer apply to the
-  requestor. The interface takes at most 8 addresses and remembers up to
-  1024 neighbours. Checked by unit tests of `core/vpn`; not yet measured
-  between machines.
+* The requestor's TCP stack is smoltcp 0.14.0 (decision 7). What the VM
+  sends waits in the connection's receive buffer while the websocket is
+  behind, and the TCP window closes. The stack is polled when a frame
+  arrives, when the application writes, reads or closes, and when smoltcp's
+  next timer is due. The interface takes at most 8 addresses and remembers
+  up to 1024 neighbours. Checked by unit tests of `core/vpn`; not yet
+  measured between machines.
+* The settings of the requestor's TCP stack are environment variables of the
+  yagna service (its environment or its `.env` file), read when a VPN
+  network is created (`core/vpn/src/settings.rs`):
+
+  | Variable | Default | Meaning |
+  |---|---|---|
+  | `REQUESTOR_RECEIVE_TCP_STACK_SIZE` | `204800` | Receive buffer of each connection, in bytes. |
+  | `REQUESTOR_SHARED_SEND_TCP_STACK_SIZE` | `409600` | Send budget of all connections to one provider together, in bytes; `0` turns it off. |
+  | `REQUESTOR_ALGO_TCP` | `none` | Congestion control: `none`, `reno` or `cubic`. |
+  | `REQUESTOR_NAGLE_TCP` | `off` | Nagle's algorithm: `on` or `off`. |
+  | `REQUESTOR_ACK_DELAY_TCP_MS` | `40` | How long an ACK waits for data to go out with it, in milliseconds; `0` for none. |
+  | `REQUESTOR_TIMEOUT_TCP_SEC` | `120` | A connection that hears nothing from the VM for this long is aborted; `0` for never. |
+  | `REQUESTOR_KEEP_ALIVE_TCP_SEC` | `30` | An idle connection checks the VM this often; `0` for never. |
+
+  Sizes are bytes, or a number with `K` or `M` (`400K`, `1M`). A value that
+  cannot be used is reported with a warning and the default is taken. Each
+  network logs its settings when it starts, as `NAME=value`:
+  `VPN <id> started, TCP settings: REQUESTOR_RECEIVE_TCP_STACK_SIZE=204800 ...`.
+  Only the defaults are measured. Every connection allocates both buffers
+  in full: the receive size plus the send size (with a budget, the budget)
+  per connection. The variables before, `YA_VPN_TCP_RX_BUFFER`,
+  `YA_VPN_PEER_SEND_BUDGET`, `YA_NET_TCP_*` and `YA_NET_STACK_POLL_*`, are
+  not read by the requestor's VPN.
 * A requestor's TCP connection is closed in the VM when its websocket ends:
   FIN after the data sent; its socket is dropped once the VM has closed its
   side too (no TIME-WAIT), or after 10 s if it has not. A connect that times

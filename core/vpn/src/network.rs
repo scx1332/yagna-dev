@@ -19,7 +19,8 @@ use uuid::Uuid;
 
 use crate::budget::{self, SendBudgets, Writer};
 use crate::message::*;
-use crate::stack::{self, Connection, ConnectionMeta, Frame, Received, Stack, TcpConfig};
+use crate::settings::TcpSettings;
+use crate::stack::{self, Connection, ConnectionMeta, Frame, Received, Stack};
 use crate::Result;
 
 use ya_core_model::activity::{VpnControl, VpnPacket};
@@ -120,8 +121,7 @@ impl VpnSupervisor {
         };
 
         let vpn_net = Network::new(&net_id, net);
-        let budget = budget::from_env();
-        let rx_buffer = stack::rx_buffer_from_env();
+        let tcp = TcpSettings::from_env();
 
         let actor = self
             .arbiter
@@ -129,8 +129,8 @@ impl VpnSupervisor {
                 let vpn = Vpn::new(
                     node_id,
                     vpn_net,
-                    create_stack_network(node_ip, net_ip, net_gw, budget, rx_buffer)?,
-                    budget,
+                    create_stack_network(node_ip, net_ip, net_gw, tcp)?,
+                    tcp.send_budget,
                 );
                 Ok::<_, Error>(vpn.start())
             })
@@ -301,9 +301,8 @@ impl Actor for Vpn {
             .spawn(ctx);
 
         log::info!(
-            "VPN {id} started, TCP send budget per peer: {} B, receive buffer per connection: {} B",
-            self.budgets.borrow().budget(),
-            self.stack.tcp_config().rx_buffer
+            "VPN {id} started, TCP settings: {}",
+            self.stack.tcp_settings()
         );
     }
 
@@ -982,7 +981,9 @@ async fn close_socket(stack: &Stack, conn: Connection, timeout: Duration) {
     {
         // A FIN that came with data is ACKed after the ACK delay: the ACK
         // goes out before the socket does.
-        tokio::time::sleep(stack::TCP_ACK_DELAY).await;
+        if let Some(delay) = stack.tcp_settings().ack_delay {
+            tokio::time::sleep(delay).await;
+        }
         stack.poll();
     } else {
         log::info!(
@@ -1075,24 +1076,11 @@ fn create_ethernet_addr(ip: IpCidr) -> EthernetAddress {
     }
 }
 
-/// The buffers of a TCP connection: with a send budget, the send buffer is
-/// as large as the budget, so that one connection alone can use it all.
-fn tcp_config(budget: usize, rx_buffer: usize) -> TcpConfig {
-    TcpConfig {
-        rx_buffer,
-        tx_buffer: match budget {
-            0 => budget::OFF_SEND_BUFFER,
-            budget => budget,
-        },
-    }
-}
-
 fn create_stack_network(
     node_ip: IpCidr,
     network_ip: IpCidr,
     network_gateway: IpAddr,
-    budget: usize,
-    rx_buffer: usize,
+    tcp: TcpSettings,
 ) -> Result<Stack> {
     let route = Route {
         cidr: network_ip,
@@ -1100,12 +1088,7 @@ fn create_stack_network(
         preferred_until: None,
         expires_at: None,
     };
-    Stack::new(
-        create_ethernet_addr(node_ip),
-        node_ip,
-        route,
-        tcp_config(budget, rx_buffer),
-    )
+    Stack::new(create_ethernet_addr(node_ip), node_ip, route, tcp)
 }
 
 #[cfg(test)]
@@ -1125,9 +1108,19 @@ mod tests {
 
     use super::*;
     use crate::budget::SendBudgets;
+    use crate::settings::{self, Algo};
 
     const KIB: usize = 1024;
     const PORT: u16 = 7001;
+
+    /// The default settings with this send budget and receive buffer.
+    fn tcp(send_budget: usize, rx_buffer: usize) -> TcpSettings {
+        TcpSettings {
+            send_budget,
+            rx_buffer,
+            ..Default::default()
+        }
+    }
 
     fn vm_endpoint() -> IpEndpoint {
         IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), PORT)
@@ -1140,16 +1133,10 @@ mod tests {
     #[actix_rt::test]
     async fn tcp_settings() {
         assert_eq!(budget::DEFAULT_BUDGET, 400 * KIB);
-        assert_eq!(stack::DEFAULT_RX_BUFFER, 200 * KIB);
+        assert_eq!(settings::DEFAULT_RX_BUFFER, 200 * KIB);
 
         let (req, vm, _wire) = wired_stacks();
-        assert_eq!(
-            req.tcp_config(),
-            TcpConfig {
-                rx_buffer: 204800,
-                tx_buffer: 409600
-            }
-        );
+        assert_eq!(req.tcp_settings(), TcpSettings::default());
         let conn = req.connect(vm_endpoint()).unwrap();
         req.with(conn, |s| {
             assert_eq!(s.recv_capacity(), 204800);
@@ -1172,20 +1159,54 @@ mod tests {
         }
 
         // The VM's stack in these tests has the budget off.
-        assert_eq!(vm.tcp_config().tx_buffer, budget::OFF_SEND_BUFFER);
+        assert_eq!(vm.tcp_settings().send_buffer(), budget::OFF_SEND_BUFFER);
     }
 
-    /// `YA_VPN_TCP_RX_BUFFER` sets the receive buffer of the connections.
+    /// `REQUESTOR_RECEIVE_TCP_STACK_SIZE` sets the receive buffer of the
+    /// connections.
     #[actix_rt::test]
     async fn rx_buffer_override() {
         let net_ip = IpCidr::new(IpAddress::v4(10, 0, 0, 0), 24);
         let node = IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24);
         let gw = IpAddr::from([10, 0, 0, 1]);
-        let req = create_stack_network(node, net_ip, gw, budget::DEFAULT_BUDGET, 64 * KIB).unwrap();
-        assert_eq!(req.tcp_config().rx_buffer, 64 * KIB);
+        let req =
+            create_stack_network(node, net_ip, gw, tcp(budget::DEFAULT_BUDGET, 64 * KIB)).unwrap();
+        assert_eq!(req.tcp_settings().rx_buffer, 64 * KIB);
         let conn = req.connect(vm_endpoint()).unwrap();
         assert_eq!(req.with(conn, |s| s.recv_capacity()), Some(64 * KIB));
         assert_eq!(req.with(conn, |s| s.send_capacity()), Some(400 * KIB));
+    }
+
+    /// Every setting reaches the sockets: here all of them away from their
+    /// defaults.
+    #[actix_rt::test]
+    async fn settings_reach_the_sockets() {
+        let net_ip = IpCidr::new(IpAddress::v4(10, 0, 0, 0), 24);
+        let node = IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24);
+        let gw = IpAddr::from([10, 0, 0, 1]);
+        for algo in [Algo::Reno, Algo::Cubic] {
+            let tcp = TcpSettings {
+                rx_buffer: 64 * KIB,
+                send_budget: 96 * KIB,
+                algo,
+                nagle: true,
+                ack_delay: None,
+                timeout: Some(Duration::from_secs(7)),
+                keep_alive: None,
+            };
+            let req = create_stack_network(node, net_ip, gw, tcp).unwrap();
+            let conn = req.connect(vm_endpoint()).unwrap();
+            req.with(conn, |s| {
+                assert_eq!(s.recv_capacity(), 64 * KIB);
+                assert_eq!(s.send_capacity(), 96 * KIB);
+                assert_eq!(s.congestion_control(), algo.into());
+                assert!(s.nagle_enabled());
+                assert_eq!(s.ack_delay(), None);
+                assert_eq!(s.timeout(), Some(Duration::from_secs(7).into()));
+                assert_eq!(s.keep_alive(), None);
+            })
+            .unwrap();
+        }
     }
 
     /// Budget 0: send buffers of 128 KiB, as the stack before, and no
@@ -1193,14 +1214,8 @@ mod tests {
     /// as it fits).
     #[test]
     fn budget_off() {
-        assert_eq!(
-            tcp_config(0, 1000),
-            TcpConfig {
-                rx_buffer: 1000,
-                tx_buffer: 128 * KIB
-            }
-        );
-        assert_eq!(tcp_config(budget::DEFAULT_BUDGET, 1000).tx_buffer, 409600);
+        assert_eq!(tcp(0, 1000).send_buffer(), 128 * KIB);
+        assert_eq!(tcp(budget::DEFAULT_BUDGET, 1000).send_buffer(), 409600);
 
         let mut budgets = SendBudgets::new(0);
         let conn = Connection {
@@ -1236,7 +1251,8 @@ mod tests {
         let net_ip = IpCidr::new(IpAddress::v4(10, 0, 0, 0), 24);
         let node = IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24);
         let gw = IpAddr::from([10, 0, 0, 1]);
-        let req = create_stack_network(node, net_ip, gw, budget::DEFAULT_BUDGET, 1024).unwrap();
+        let req =
+            create_stack_network(node, net_ip, gw, tcp(budget::DEFAULT_BUDGET, 1024)).unwrap();
         let mut out = req.egress_receiver().unwrap();
 
         let asker = EthernetAddress([0x02, 0, 0, 0, 0, 9]);
@@ -1365,12 +1381,17 @@ mod tests {
     /// requestor's (.1, with the default send budget) and a VM's (.2, with
     /// none). Nothing polls them but frames and their own timers.
     fn wired_stacks() -> (Stack, Stack, Wire) {
+        wired_stacks_with(TcpSettings::default())
+    }
+
+    /// As [`wired_stacks`], the requestor's stack with these settings.
+    fn wired_stacks_with(requestor: TcpSettings) -> (Stack, Stack, Wire) {
         let net_ip = IpCidr::new(IpAddress::v4(10, 0, 0, 0), 24);
         let node = |ip| IpCidr::new(IpAddress::v4(10, 0, 0, ip), 24);
         let gw = IpAddr::from([10, 0, 0, 1]);
-        let rx = stack::DEFAULT_RX_BUFFER;
-        let req = create_stack_network(node(1), net_ip, gw, budget::DEFAULT_BUDGET, rx).unwrap();
-        let vm = create_stack_network(node(2), net_ip, gw, 0, rx).unwrap();
+        let rx = settings::DEFAULT_RX_BUFFER;
+        let req = create_stack_network(node(1), net_ip, gw, requestor).unwrap();
+        let vm = create_stack_network(node(2), net_ip, gw, tcp(0, rx)).unwrap();
         let wire = Wire::default();
         for (from, to, to_vm) in [(&req, &vm, true), (&vm, &req, false)] {
             let (to, wire) = (to.clone(), wire.clone());
@@ -1693,6 +1714,35 @@ mod tests {
         assert_eq!(wire.resets.get(), 0);
     }
 
+    /// The same transfer with each congestion control a user can choose.
+    #[actix_rt::test]
+    async fn transfer_to_vm_with_congestion_control() {
+        for algo in [Algo::Reno, Algo::Cubic] {
+            let (req, vm, wire) = wired_stacks_with(TcpSettings {
+                algo,
+                ..Default::default()
+            });
+            let app = VmApp::start(&vm, None);
+            let conn = connect(&req).await;
+            assert_eq!(
+                req.with(conn, |s| s.congestion_control()),
+                Some(algo.into())
+            );
+            let budgets = budgets_for(&[conn]);
+
+            let data = pattern(2 * 1024 * KIB + 123);
+            for piece in data.chunks(64 * KIB) {
+                send_in_budget(req.clone(), budgets.clone(), piece.to_vec(), conn)
+                    .await
+                    .unwrap();
+            }
+            app.wait("all data", |a| a.data.borrow().len() >= data.len())
+                .await;
+            assert!(*app.data.borrow() == data, "{:?}", algo);
+            assert_eq!(wire.resets.get(), 0, "{:?}", algo);
+        }
+    }
+
     /// More than both buffers from the VM, through a connection's reader:
     /// all of it reaches the websocket's channel as sent. Once both sides
     /// have closed, the reader ends.
@@ -1746,7 +1796,7 @@ mod tests {
         let (from, sent, vm_conn) = (vm.clone(), data.clone(), app.conn);
         tokio::task::spawn_local(async move { from.send(vm_conn, &sent).await.unwrap() });
 
-        let rx_buffer = stack::DEFAULT_RX_BUFFER;
+        let rx_buffer = settings::DEFAULT_RX_BUFFER;
         let recv_queue = || req.with(conn, |s| s.recv_queue()).unwrap();
         wait_until("receive buffer full", || recv_queue() == rx_buffer).await;
         let vm_queue = vm.send_queue(vm_conn).unwrap();
