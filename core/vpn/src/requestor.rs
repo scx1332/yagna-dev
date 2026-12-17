@@ -2,6 +2,7 @@
 
 use crate::message::*;
 use crate::network::{Vpn, VpnSupervisor};
+use crate::stack::ConnectionMeta;
 use actix::prelude::*;
 use actix_web::{web, HttpRequest, HttpResponse, Responder, ResponseError};
 use actix_web_actors::ws;
@@ -17,7 +18,6 @@ use std::time::{Duration, Instant};
 use ya_client_model::net::*;
 use ya_client_model::{ErrorMessage, NodeId};
 use ya_service_api_web::middleware::Identity;
-use ya_utils_networking::vpn::stack::connection::ConnectionMeta;
 use ya_utils_networking::vpn::{Error as VpnError, Protocol};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -303,7 +303,7 @@ impl Actor for VpnWebSocket {
         // Each packet waits for its reply, so what the client sent before a
         // Close is in the stack already: the FIN follows it.
         self.vpn.do_send(DisconnectTcp {
-            desc: self.meta.into(),
+            meta: self.meta,
             reason: DisconnectReason::SinkClosed,
         });
     }

@@ -1,31 +1,34 @@
 //! One send budget per peer, shared by the peer's TCP connections.
 //!
-//! The VPN's TCP stack (smoltcp 0.8) has no congestion control: a connection
-//! sends what its send buffer holds as fast as the peer's window allows. All
-//! connections to a peer share one push queue in the net (1024 frames),
-//! which drops what does not fit, and each lost segment costs a resend of
-//! everything after it. So the bytes a peer's connections keep in their send
-//! buffers (not sent yet, or not acknowledged) are limited together: with
-//! `n` active connections each may hold `max(FLOOR, budget / n)`. A
-//! connection is active while a write is in progress on it or its send
-//! buffer is not empty. A writer whose share is used waits until an ACK
-//! frees room ([`SendBudgets::wake`]), a connection of its peer ends, or
-//! [`TICK`] passes.
+//! The VPN's TCP stack runs without congestion control (smoltcp's
+//! `CongestionControl::None`): a connection sends what its send buffer holds
+//! as fast as the peer's window allows. All connections to a peer share one
+//! push queue in the net (1024 frames), which drops what does not fit, and
+//! each lost segment costs a resend of everything after it. So the bytes a
+//! peer's connections keep in their send buffers (not sent yet, or not
+//! acknowledged) are limited together: with `n` active connections each may
+//! hold `max(FLOOR, budget / n)`. A connection is active while a write is in
+//! progress on it or its send buffer is not empty. A writer whose share is
+//! used waits until an ACK frees room ([`SendBudgets::wake`]), a connection
+//! of its peer ends, or [`TICK`] passes.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use smoltcp::iface::SocketHandle;
 use smoltcp::wire::IpAddress;
 use tokio::sync::Notify;
 
-use ya_utils_networking::vpn::stack::Connection;
+use crate::stack::Connection;
 
-/// The budget per peer in bytes; 0 turns it off (and keeps the stack's
-/// 128 KiB send buffers).
+/// The budget per peer in bytes; 0 turns it off (connections then get send
+/// buffers of [`OFF_SEND_BUFFER`]). With a budget, a connection's send buffer
+/// is as large as the budget.
 pub const BUDGET_ENV: &str = "YA_VPN_PEER_SEND_BUDGET";
-pub const DEFAULT_BUDGET: usize = 512 * 1024;
+pub const DEFAULT_BUDGET: usize = 400 * 1024;
+
+/// The send buffer of a connection when the budget is off.
+pub const OFF_SEND_BUFFER: usize = 128 * 1024;
 
 /// The least a connection may hold, however many share the budget: every
 /// connection makes progress.
@@ -68,9 +71,7 @@ struct Conn {
     wake: Rc<Notify>,
 }
 
-/// The send budgets of the peers (remote IP addresses) of one VPN. A
-/// connection is known by its socket handle and its endpoints: the stack
-/// reuses the handle of a closed socket.
+/// The send budgets of the peers (remote IP addresses) of one VPN.
 pub struct SendBudgets {
     budget: usize,
     peers: HashMap<IpAddress, HashMap<Connection, Conn>>,
@@ -139,11 +140,11 @@ impl SendBudgets {
 
     /// The bytes the connection may add to its send buffer now; `None` (no
     /// limit) for a connection not tracked. `send_queue` gives the bytes in
-    /// a socket's send buffer.
+    /// a connection's send buffer.
     pub fn allowance(
         &self,
         conn: Connection,
-        send_queue: impl Fn(SocketHandle) -> Option<usize>,
+        send_queue: impl Fn(Connection) -> Option<usize>,
     ) -> Option<usize> {
         let conns = self.peers.get(&conn.meta.remote.addr)?;
         conns.get(&conn)?;
@@ -157,7 +158,7 @@ impl SendBudgets {
 
     /// Wakes the waiting writers that have room in their share again. Called
     /// after the stack took incoming frames: their ACKs free room.
-    pub fn wake(&self, send_queue: impl Fn(SocketHandle) -> Option<usize>) {
+    pub fn wake(&self, send_queue: impl Fn(Connection) -> Option<usize>) {
         if self.waiting == 0 {
             return;
         }
@@ -179,11 +180,11 @@ impl SendBudgets {
     fn queues(
         &self,
         conns: &HashMap<Connection, Conn>,
-        send_queue: &impl Fn(SocketHandle) -> Option<usize>,
+        send_queue: &impl Fn(Connection) -> Option<usize>,
     ) -> (usize, Vec<(Connection, usize)>) {
         let queued: Vec<_> = conns
             .keys()
-            .map(|c| (*c, send_queue(c.handle).unwrap_or(0)))
+            .map(|c| (*c, send_queue(*c).unwrap_or(0)))
             .collect();
         let active = queued
             .iter()
@@ -198,43 +199,46 @@ mod tests {
     use std::cell::RefCell;
 
     use futures::FutureExt;
-    use smoltcp::socket::{UdpPacketMetadata, UdpSocket, UdpSocketBuffer};
-    use smoltcp::wire::{IpEndpoint, Ipv4Address};
-    use ya_utils_networking::vpn::stack::connection::ConnectionMeta;
-    use ya_utils_networking::vpn::stack::interface::tun_iface;
-    use ya_utils_networking::vpn::Protocol;
+    use smoltcp::wire::IpEndpoint;
 
     use super::*;
+    use crate::stack::ConnectionMeta;
 
     const KIB: usize = 1024;
 
-    /// A connection from 10.0.0.1 to each 10.0.0.`peer`, on distinct sockets.
+    /// A connection from 10.0.0.1 to each 10.0.0.`peer`, from distinct ports.
     fn conns(peers: &[u8]) -> Vec<Connection> {
-        let mut iface = tun_iface(1400);
-        let at = |ip, port| IpEndpoint::new(Ipv4Address::new(10, 0, 0, ip).into(), port);
+        let at = |ip, port| IpEndpoint::new(IpAddress::v4(10, 0, 0, ip), port);
         (1000..)
             .zip(peers)
-            .map(|(port, peer)| {
-                let buf = || UdpSocketBuffer::new(vec![UdpPacketMetadata::EMPTY], vec![0; 1]);
-                let handle = iface.add_socket(UdpSocket::new(buf(), buf()));
-                let meta = ConnectionMeta::new(Protocol::Tcp, at(1, port), at(*peer, 22));
-                Connection { handle, meta }
+            .map(|(port, peer)| Connection {
+                id: u64::from(port),
+                meta: ConnectionMeta {
+                    local: at(1, port),
+                    remote: at(*peer, 22),
+                },
             })
             .collect()
     }
 
     /// Send queues the test sets by hand.
     #[derive(Default)]
-    struct Queues(RefCell<HashMap<SocketHandle, usize>>);
+    struct Queues(RefCell<HashMap<Connection, usize>>);
 
     impl Queues {
         fn set(&self, c: Connection, bytes: usize) {
-            self.0.borrow_mut().insert(c.handle, bytes);
+            self.0.borrow_mut().insert(c, bytes);
         }
 
-        fn get(&self) -> impl Fn(SocketHandle) -> Option<usize> + '_ {
-            move |h| Some(self.0.borrow().get(&h).copied().unwrap_or(0))
+        fn get(&self) -> impl Fn(Connection) -> Option<usize> + '_ {
+            move |c| Some(self.0.borrow().get(&c).copied().unwrap_or(0))
         }
+    }
+
+    #[test]
+    fn default_budget() {
+        assert_eq!(DEFAULT_BUDGET, 409600);
+        assert_eq!(FLOOR, 4096);
     }
 
     #[test]
