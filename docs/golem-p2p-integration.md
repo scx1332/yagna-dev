@@ -50,6 +50,21 @@ Taken on 2026-12-12:
      upload from about 3.4 to 13 MiB/s, but 8 parallel uploads fell from
      about 5 to under 1 MiB/s, and the measurement was not finished.
 
+Taken on 2026-12-16:
+
+7. **The requestor's VPN runs on smoltcp 0.14.0 as released.** This replaces
+   decision 6 for the requestor's side. `core/vpn` has a small stack of its
+   own (`core/vpn/src/stack.rs`) on the crates.io release, without changes;
+   it no longer uses `ya-relay-stack` or `ya-smoltcp`. The settings are the
+   ones measured on emulated lines with a device's queue: a receive buffer
+   of 200 KiB per connection, one send budget of 400 KiB per peer, Nagle
+   off, delayed ACK 40 ms, smoltcp's own congestion control off, and
+   smoltcp's own timers in place of a 250 ms poll. The sizes suit what the
+   VPN is for, control traffic and moderate streams of output, not heavy
+   downloads. VPN traffic stays Ethernet frames through the tunnel. The
+   ExeUnit's outbound proxy keeps `ya-relay-stack` for now, and so does the
+   old ya-relay backend.
+
 ## What the first release contains
 
 Scope following decision 4, confirmed by the owner on 2026-12-06.
@@ -88,8 +103,9 @@ closed-network membership, Windows and macOS validation beyond a build.
 4. **Network.** Relays and directories for the new network, soak tests,
    platform builds.
 5. **Cleanup.** Remove the `hybrid` and `central` backends and
-   `ya-relay-client`. `ya-relay-stack` stays: it is the user-space TCP/IP
-   stack of the VPN and does not depend on the transport.
+   `ya-relay-client`. `ya-relay-stack` is still the user-space TCP/IP stack
+   of the ExeUnit's outbound proxy; the requestor's VPN no longer uses it
+   (decision 7).
 
 ## Status
 
@@ -190,21 +206,29 @@ Placeholders that later stages replace:
   dropped, stream fallbacks, ICMP, binds) are logged at info level when a
   push stream ends.
 * One TCP send budget per VPN peer, `YA_VPN_PEER_SEND_BUDGET` in bytes,
-  default 512 KiB, `0` for the behaviour before (128 KiB per connection, no
-  limit together). The requestor's TCP stack has no congestion control, and
-  all connections to a peer share the 1024-push queue above, so their send
+  default 400 KiB, `0` for the behaviour before (128 KiB per connection, no
+  limit together). The requestor's TCP stack runs without congestion control,
+  and all connections to a peer share the 1024-push queue above, so their send
   buffers are limited together: with `n` active connections each may hold
   `max(4 KiB, budget / n)` bytes not sent or not acknowledged; a writer over
   its share waits for ACKs (`core/vpn/src/budget.rs`). This caps the traffic
-  to one peer at about budget / round-trip time. It needs
-  `Network::send_queue` of `ya-relay-stack`: 0.5.0 plus that one function,
-  from branch `stack-send-queue` of `scx1332/ya-relay`. On two machines
+  to one peer at about budget / round-trip time. Measured with the stack
+  before (smoltcp 0.8.1) and a 512 KiB budget, on two machines
   (direct path, 35 ms): 1 upload 3.4 -> 12.5 MiB/s, 32 uploads 4.4 -> 13.1
   (pushes dropped at the queue: 62-72 thousand per run -> 0), 8 uploads
   15.0 -> 12.6; downloads the same. Not tested on long or relayed paths. Not
   covered: the provider's side (its queue still drops pushes in parallel
   downloads). A push queue logs its counters (queued, dropped, sent, lost)
   at info level when its stream ends, and every 10 s while it drops.
+* The requestor's TCP stack is smoltcp 0.14.0 (decision 7). A connection's
+  receive buffer is `YA_VPN_TCP_RX_BUFFER` bytes, default 200 KiB; what the
+  VM sends waits there while the websocket is behind, and the TCP window
+  closes. The stack is polled when a frame arrives, when the application
+  writes, reads or closes, and when smoltcp's next timer is due. The
+  `YA_NET_TCP_*` and `YA_NET_STACK_POLL_*` variables no longer apply to the
+  requestor. The interface takes at most 8 addresses and remembers up to
+  1024 neighbours. Checked by unit tests of `core/vpn`; not yet measured
+  between machines.
 * A requestor's TCP connection is closed in the VM when its websocket ends:
   FIN after the data sent; its socket is dropped once the VM has closed its
   side too (no TIME-WAIT), or after 10 s if it has not. A connect that times
