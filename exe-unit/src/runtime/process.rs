@@ -4,17 +4,21 @@ use std::hash::{Hash, Hasher};
 use std::ops::Not;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use actix::prelude::*;
-use futures::future::{self, LocalBoxFuture};
+use futures::future::{self, BoxFuture, LocalBoxFuture};
 use futures::{FutureExt, TryFutureExt};
 use tokio::process::Command;
 
 use ya_agreement_utils::agreement::OfferTemplate;
 use ya_client_model::activity::{CommandOutput, ExeScriptCommand};
 use ya_manifest_utils::Feature;
-use ya_runtime_api::server::{spawn, RunProcess, RuntimeControl, RuntimeService};
+use ya_runtime_api::server::{
+    spawn, AsyncResponse, CreateNetwork, CreateNetworkResp, KillProcess, RunProcess,
+    RunProcessResp, RuntimeControl, RuntimeService,
+};
 use ya_utils_process::{kill, ProcessTree, SystemError};
 
 use crate::acl::Acl;
@@ -29,6 +33,7 @@ use crate::network::vpn::{start_vpn, Vpn};
 use crate::network::Endpoint;
 use crate::output::forward_output;
 use crate::runtime::event::EventMonitor;
+use crate::runtime::linked::{LinkedOutput, LinkedRuntime};
 use crate::runtime::{Runtime, RuntimeMode};
 use crate::state::Deployment;
 use crate::ExeUnitContext;
@@ -62,6 +67,8 @@ fn validate_cli_option_value(field: &str, value: &str) -> Result<(), Error> {
 pub struct RuntimeProcess {
     ctx: RuntimeProcessContext,
     binary: PathBuf,
+    /// Used instead of running `binary`.
+    linked: Option<Rc<dyn LinkedRuntime>>,
     deployment: Deployment,
     children: HashSet<ChildProcess>,
     service: Option<ProcessService>,
@@ -76,6 +83,7 @@ impl RuntimeProcess {
         Self {
             ctx: ctx.into(),
             binary,
+            linked: None,
             deployment: Default::default(),
             children: Default::default(),
             service: None,
@@ -83,6 +91,15 @@ impl RuntimeProcess {
             acl: ctx.acl.clone(),
             vpn: None,
             inet: None,
+        }
+    }
+
+    /// With a runtime linked into this executable, which runs the commands
+    /// instead of `binary`.
+    pub fn linked(ctx: &ExeUnitContext, binary: PathBuf, runtime: Rc<dyn LinkedRuntime>) -> Self {
+        Self {
+            linked: Some(runtime),
+            ..Self::new(ctx, binary)
         }
     }
 
@@ -113,16 +130,35 @@ impl RuntimeProcess {
         args.push("offer-template".to_string());
 
         let result = Self::run_cmd(binary.clone(), args)?;
-        match result.status.success() {
+        Self::read_offer_template(binary.display(), result.status.success(), &result.stdout)
+    }
+
+    /// [`Self::offer_template`] of a linked runtime.
+    pub async fn linked_offer_template(
+        runtime: &dyn LinkedRuntime,
+        mut args: Vec<String>,
+    ) -> Result<OfferTemplate, Error> {
+        args.push("offer-template".to_string());
+
+        let result = Self::run_linked_cmd(runtime, args).await?;
+        Self::read_offer_template("linked runtime", result.success(), &result.stdout)
+    }
+
+    fn read_offer_template(
+        runtime: impl std::fmt::Display,
+        success: bool,
+        stdout: &[u8],
+    ) -> Result<OfferTemplate, Error> {
+        match success {
             true => Ok(
-                Self::deserialize_output::<OfferTemplate>(&result.stdout).map_err(|e| {
-                    let msg = format!("Invalid offer template [{}]: {:?}", binary.display(), e);
+                Self::deserialize_output::<OfferTemplate>(stdout).map_err(|e| {
+                    let msg = format!("Invalid offer template [{}]: {:?}", runtime, e);
                     log::error!(
                         "Invalid offer template [{}]: {:?}. stdout: {}, binary stdout: {:?}",
-                        binary.display(),
+                        runtime,
                         e,
-                        String::from_utf8_lossy(&result.stdout),
-                        result.stdout
+                        String::from_utf8_lossy(stdout),
+                        stdout
                     );
                     Error::Other(msg)
                 })?,
@@ -130,7 +166,7 @@ impl RuntimeProcess {
             false => {
                 log::info!(
                     "Cannot read offer template from runtime; using defaults [{}]",
-                    binary.display()
+                    runtime
                 );
                 Ok(OfferTemplate::default())
             }
@@ -140,6 +176,30 @@ impl RuntimeProcess {
     pub fn test(binary: PathBuf, mut args: Vec<String>) -> Result<std::process::Output, Error> {
         args.push("test".to_string());
         Ok(Self::run_cmd(binary, args)?)
+    }
+
+    /// [`Self::test`] of a linked runtime.
+    pub async fn linked_test(
+        runtime: &dyn LinkedRuntime,
+        mut args: Vec<String>,
+    ) -> Result<LinkedOutput, Error> {
+        args.push("test".to_string());
+        Self::run_linked_cmd(runtime, args).await
+    }
+
+    async fn run_linked_cmd(
+        runtime: &dyn LinkedRuntime,
+        args: Vec<String>,
+    ) -> Result<LinkedOutput, Error> {
+        log::info!(
+            "Executing the linked runtime with {:?} from path {:?}",
+            args,
+            std::env::current_dir()
+        );
+        runtime
+            .command(None, args.into_iter().map(OsString::from).collect())
+            .await
+            .map_err(|e| Error::runtime(format!("{e:#}")))
     }
 
     fn run_cmd(binary: PathBuf, args: Vec<String>) -> std::io::Result<std::process::Output> {
@@ -261,6 +321,10 @@ impl RuntimeProcess {
         let binary = self.binary.clone();
         let work_dir = self.ctx.work_dir.clone();
 
+        if let Some(runtime) = self.linked.clone() {
+            return Self::handle_linked_command(runtime, work_dir, rt_args, ctx);
+        }
+
         log::info!(
             "Executing {:?} with {:?} from path {:?}",
             binary,
@@ -304,6 +368,41 @@ impl RuntimeProcess {
         .boxed_local()
     }
 
+    /// [`Self::handle_process_command`] with a linked runtime: its output is
+    /// forwarded when the command has ended.
+    fn handle_linked_command<'f>(
+        runtime: Rc<dyn LinkedRuntime>,
+        work_dir: PathBuf,
+        rt_args: CommandArgs,
+        ctx: CommandContext,
+    ) -> LocalBoxFuture<'f, Result<i32, Error>> {
+        log::info!(
+            "Executing the linked runtime with {:?} in {:?}",
+            rt_args,
+            work_dir
+        );
+
+        async move {
+            let output = runtime
+                .command(Some(work_dir), rt_args.into_iter().collect())
+                .await
+                .map_err(|e| Error::runtime(format!("{e:#}")))?;
+
+            let idx = ctx.idx;
+            let id = ctx.batch_id.clone();
+            let stdout = forward_output(std::io::Cursor::new(output.stdout), &ctx.tx, move |out| {
+                RuntimeEvent::stdout(id.clone(), idx, CommandOutput::Bin(out))
+            });
+            let id = ctx.batch_id.clone();
+            let stderr = forward_output(std::io::Cursor::new(output.stderr), &ctx.tx, move |out| {
+                RuntimeEvent::stderr(id.clone(), idx, CommandOutput::Bin(out))
+            });
+            future::join(stdout, stderr).await;
+            Ok(output.code)
+        }
+        .boxed_local()
+    }
+
     fn handle_service_command<'f>(
         &mut self,
         cmd: ExecuteCommand,
@@ -335,6 +434,7 @@ impl RuntimeProcess {
 
         let rt_ctx = self.ctx.clone();
         let rt_binary = self.binary.clone();
+        let linked = self.linked.clone();
         let mut rt_args = match self.args() {
             Ok(rt_args) => rt_args,
             Err(err) => return Box::pin(future::err(err)),
@@ -365,20 +465,37 @@ impl RuntimeProcess {
 
             rt_args.arg("start").args(args);
 
-            log::info!(
-                "Executing {:?} with {:?} from path {:?}",
-                rt_binary,
-                rt_args,
-                std::env::current_dir()
-            );
+            let service = match linked {
+                Some(runtime) => {
+                    log::info!(
+                        "Starting the linked runtime with {:?} in {:?}",
+                        rt_args,
+                        rt_ctx.work_dir
+                    );
+                    let args = rt_args.into_iter().collect();
+                    runtime
+                        .start(rt_ctx.work_dir.clone(), args, Box::new(monitor.clone()))
+                        .await
+                        .map_err(|e| Error::runtime(format!("{e:#}")))?
+                }
+                None => {
+                    log::info!(
+                        "Executing {:?} with {:?} from path {:?}",
+                        rt_binary,
+                        rt_args,
+                        std::env::current_dir()
+                    );
 
-            let mut command = Command::new(&rt_binary);
-            command.current_dir(&rt_ctx.work_dir);
-            command.args(rt_args);
+                    let mut command = Command::new(&rt_binary);
+                    command.current_dir(&rt_ctx.work_dir);
+                    command.args(rt_args);
 
-            let service = spawn(command, monitor.clone())
-                .map_err(Error::runtime)
-                .await?;
+                    let service = spawn(command, monitor.clone())
+                        .map_err(Error::runtime)
+                        .await?;
+                    ProcessService::new(service)
+                }
+            };
             let hello = service
                 .hello(SERVICE_PROTOCOL_VERSION)
                 .map_err(|e| Error::runtime(format!("service hello error: {e:?}")));
@@ -416,9 +533,7 @@ impl RuntimeProcess {
                 future::Either::Right((result, _)) => result.map(|_| ())?,
             }
 
-            address
-                .send(SetProcessService(ProcessService::new(service)))
-                .await?;
+            address.send(SetProcessService(service)).await?;
             Ok(0)
         }
         .boxed_local()
@@ -751,8 +866,9 @@ impl std::fmt::Display for CommandArgs {
     }
 }
 
+/// A runtime service: the runtime started with `start`.
 #[derive(Clone)]
-struct ProcessService {
+pub struct ProcessService {
     service: Arc<dyn RuntimeService + Send + Sync + 'static>,
     control: Arc<dyn RuntimeControl + Send + Sync + 'static>,
 }
@@ -766,6 +882,42 @@ impl ProcessService {
             service: Arc::new(service.clone()),
             control: Arc::new(service),
         }
+    }
+}
+
+impl RuntimeService for ProcessService {
+    fn hello(&self, version: &str) -> AsyncResponse<'_, String> {
+        self.service.hello(version)
+    }
+
+    fn run_process(&self, run: RunProcess) -> AsyncResponse<'_, RunProcessResp> {
+        self.service.run_process(run)
+    }
+
+    fn kill_process(&self, kill: KillProcess) -> AsyncResponse<'_, ()> {
+        self.service.kill_process(kill)
+    }
+
+    fn create_network(&self, network: CreateNetwork) -> AsyncResponse<'_, CreateNetworkResp> {
+        self.service.create_network(network)
+    }
+
+    fn shutdown(&self) -> AsyncResponse<'_, ()> {
+        self.service.shutdown()
+    }
+}
+
+impl RuntimeControl for ProcessService {
+    fn id(&self) -> u32 {
+        self.control.id()
+    }
+
+    fn stop(&self) {
+        self.control.stop()
+    }
+
+    fn stopped(&self) -> BoxFuture<'_, i32> {
+        self.control.stopped()
     }
 }
 

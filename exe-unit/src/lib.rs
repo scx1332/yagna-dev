@@ -21,6 +21,7 @@ use crate::data_channel::{DataChannel, DataChannelService};
 use crate::error::Error;
 use crate::manifest::ManifestContext;
 use crate::message::{GetState, GetStateResponse, Register};
+use crate::runtime::linked::LinkedRuntime;
 use crate::runtime::process::RuntimeProcess;
 use crate::service::signal::SignalMonitor;
 use crate::state::Supervision;
@@ -223,9 +224,20 @@ fn control_acl(requestor_id: Option<String>) -> Acl {
     acl
 }
 
+pub async fn run(cli: Cli) -> anyhow::Result<()> {
+    run_with(cli, None).await
+}
+
+/// [`run`] with a runtime linked into this executable, used instead of
+/// running the runtime binary. The command line is the same; `--binary` must
+/// still name an existing file.
+pub async fn run_linked(cli: Cli, runtime: Rc<dyn LinkedRuntime>) -> anyhow::Result<()> {
+    run_with(cli, Some(runtime)).await
+}
+
 // We need this mut for conditional compilation for sgx
 #[allow(unused_mut)]
-pub async fn run(mut cli: Cli) -> anyhow::Result<()> {
+async fn run_with(mut cli: Cli, linked: Option<Rc<dyn LinkedRuntime>>) -> anyhow::Result<()> {
     log::debug!("CLI args: {:?}", cli);
 
     if !cli.binary.exists() {
@@ -268,32 +280,50 @@ pub async fn run(mut cli: Cli) -> anyhow::Result<()> {
         }
         Command::OfferTemplate => {
             let args = cli.runtime_arg.clone();
-            let offer_template = ExeUnit::<RuntimeProcess>::offer_template(cli.binary, args)?;
+            let offer_template = match &linked {
+                Some(runtime) => {
+                    ExeUnit::<RuntimeProcess>::linked_offer_template(runtime.as_ref(), args).await?
+                }
+                None => ExeUnit::<RuntimeProcess>::offer_template(cli.binary, args)?,
+            };
             println!("{}", serde_json::to_string(&offer_template)?);
             return Ok(());
         }
         Command::Test => {
             let args = cli.runtime_arg.clone();
-            let output = ExeUnit::<RuntimeProcess>::test(cli.binary, args)?;
-            println!("{}", String::from_utf8_lossy(&output.stdout));
-            eprintln!("{}", String::from_utf8_lossy(&output.stderr));
-            if !output.status.success() {
+            let (success, stdout, stderr) = match &linked {
+                Some(runtime) => {
+                    let output =
+                        ExeUnit::<RuntimeProcess>::linked_test(runtime.as_ref(), args).await?;
+                    (output.success(), output.stdout, output.stderr)
+                }
+                None => {
+                    let output = ExeUnit::<RuntimeProcess>::test(cli.binary, args)?;
+                    (output.status.success(), output.stdout, output.stderr)
+                }
+            };
+            println!("{}", String::from_utf8_lossy(&stdout));
+            eprintln!("{}", String::from_utf8_lossy(&stderr));
+            if !success {
                 bail!("Test failed");
             }
             return Ok(());
         }
     };
 
-    let exe_unit = exe_unit(ExeUnitConfig {
-        report_url: ctx_report_url,
-        service_id: ctx_activity_id.clone(),
-        runtime_args: cli.runtime_arg,
-        binary: cli.binary,
-        supervise: cli.supervise,
-        sec_key: cli.sec_key,
-        args,
-        requestor_pub_key: cli.requestor_pub_key,
-    })
+    let exe_unit = exe_unit_with(
+        ExeUnitConfig {
+            report_url: ctx_report_url,
+            service_id: ctx_activity_id.clone(),
+            runtime_args: cli.runtime_arg,
+            binary: cli.binary,
+            supervise: cli.supervise,
+            sec_key: cli.sec_key,
+            args,
+            requestor_pub_key: cli.requestor_pub_key,
+        },
+        linked,
+    )
     .await?;
 
     if let Some(exe_script) = commands {
@@ -319,9 +349,16 @@ pub struct ExeUnitConfig {
     pub requestor_pub_key: Option<String>,
 }
 
+pub async fn exe_unit(config: ExeUnitConfig) -> anyhow::Result<Addr<ExeUnit<RuntimeProcess>>> {
+    exe_unit_with(config, None).await
+}
+
 // Mut is necessary in case of sgx compilation :(((((
 #[allow(unused_mut)]
-pub async fn exe_unit(mut config: ExeUnitConfig) -> anyhow::Result<Addr<ExeUnit<RuntimeProcess>>> {
+async fn exe_unit_with(
+    mut config: ExeUnitConfig,
+    linked: Option<Rc<dyn LinkedRuntime>>,
+) -> anyhow::Result<Addr<ExeUnit<RuntimeProcess>>> {
     let started = std::time::Instant::now();
     let args = config.args;
     if !args.agreement.exists() {
@@ -434,7 +471,11 @@ pub async fn exe_unit(mut config: ExeUnitConfig) -> anyhow::Result<Addr<ExeUnit<
     let calls_endpoint = ctx.endpoint.clone();
     let counters = service::counters::build(&ctx, Some(1000), ctx.supervise.hardware).start();
     let transfers = TransferService::new(transfer_ctx).start();
-    let runtime = RuntimeProcess::new(&ctx, config.binary).start();
+    let runtime = match linked {
+        Some(runtime) => RuntimeProcess::linked(&ctx, config.binary, runtime),
+        None => RuntimeProcess::new(&ctx, config.binary),
+    }
+    .start();
     let exe_unit = ExeUnit::new(ctx, counters, transfers, runtime).start();
     let signals = SignalMonitor::new(exe_unit.clone()).start();
     exe_unit.send(Register(signals)).await?;

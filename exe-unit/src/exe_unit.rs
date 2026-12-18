@@ -33,6 +33,7 @@ use crate::message::{
     EventSender, ExecuteCommand, GetStdOut, Initialize, RuntimeEvent, SetState, Shutdown,
     ShutdownReason, SignExeScript, Stop, UpdateDeployment,
 };
+use crate::runtime::linked::{LinkedOutput, LinkedRuntime};
 use crate::runtime::{Runtime, RuntimeMode};
 use crate::service::{self, ServiceAddr, ServiceControl};
 use crate::state::{ExeUnitState, StateError, Supervision};
@@ -85,6 +86,21 @@ impl<R: Runtime> ExeUnit<R> {
         use crate::runtime::process::RuntimeProcess;
 
         let runtime_template = RuntimeProcess::offer_template(binary, args)?;
+        Ok(Self::supervisor_offer_template(runtime_template))
+    }
+
+    /// [`Self::offer_template`] of a linked runtime.
+    pub async fn linked_offer_template(
+        runtime: &dyn LinkedRuntime,
+        args: Vec<String>,
+    ) -> crate::Result<OfferTemplate> {
+        use crate::runtime::process::RuntimeProcess;
+
+        let runtime_template = RuntimeProcess::linked_offer_template(runtime, args).await?;
+        Ok(Self::supervisor_offer_template(runtime_template))
+    }
+
+    fn supervisor_offer_template(runtime_template: OfferTemplate) -> OfferTemplate {
         let supervisor_template = OfferTemplate::new(serde_json::json!({
             "golem.com.usage.vector": service::counters::usage_vector(),
             "golem.activity.caps.transfer.protocol": TransferService::schemes(),
@@ -92,12 +108,21 @@ impl<R: Runtime> ExeUnit<R> {
             "golem.activity.caps.deploy.report-progress": true,
         }));
 
-        Ok(supervisor_template.patch(runtime_template))
+        supervisor_template.patch(runtime_template)
     }
 
     pub fn test(binary: PathBuf, args: Vec<String>) -> crate::Result<std::process::Output> {
         use crate::runtime::process::RuntimeProcess;
         RuntimeProcess::test(binary, args)
+    }
+
+    /// [`Self::test`] of a linked runtime.
+    pub async fn linked_test(
+        runtime: &dyn LinkedRuntime,
+        args: Vec<String>,
+    ) -> crate::Result<LinkedOutput> {
+        use crate::runtime::process::RuntimeProcess;
+        RuntimeProcess::linked_test(runtime, args).await
     }
 
     fn report_usage(&mut self, context: &mut Context<Self>) {
