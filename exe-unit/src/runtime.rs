@@ -3,7 +3,6 @@ use actix::prelude::*;
 use ya_runtime_api::deploy::StartMode;
 
 mod event;
-pub mod linked;
 pub mod process;
 
 pub trait Runtime:
