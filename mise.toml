@@ -7,7 +7,7 @@ node = "20.20.2"
 poetry = "2.2.1"
 protoc = "24.4"
 python = "3.12.13"
-rust = { version = "1.97.0", components = ["rustfmt", "clippy"], profile = "minimal" }
+rust = { version = "1.99.1", components = ["rustfmt", "clippy"], profile = "minimal" }
 shellcheck = "0.11.0"
 "cargo:cross" = "0.2.5"
 "cargo:cargo-deb" = "3.7.0"

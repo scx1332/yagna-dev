@@ -123,7 +123,8 @@ impl Net {
             log::info!("NET shutdown due to timeout.");
         }
 
-        if let Some(sender) = { SHUTDOWN_TX.write().await.take() } {
+        let sender = SHUTDOWN_TX.write().await.take();
+        if let Some(sender) = sender {
             let _ = sender.send(());
         }
         Ok(())

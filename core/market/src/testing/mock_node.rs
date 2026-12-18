@@ -603,6 +603,7 @@ pub mod default {
         RejectProposalError, TerminateAgreementError, TerminationNoticeError,
     };
 
+    #[allow(clippy::result_unit_err)]
     pub async fn empty_on_offers_retrieved(
         _caller: String,
         _msg: OffersRetrieved,
@@ -610,6 +611,7 @@ pub mod default {
         Ok(vec![])
     }
 
+    #[allow(clippy::result_unit_err)]
     pub async fn empty_on_offers_bcast(
         _caller: String,
         _msg: OffersBcast,
@@ -631,6 +633,7 @@ pub mod default {
         Ok(QueryOffersResult::default())
     }
 
+    #[allow(clippy::result_unit_err)]
     pub async fn empty_on_offer_unsubscribed_bcast(
         _caller: String,
         _msg: UnsubscribedOffersBcast,

@@ -397,7 +397,7 @@ golem-p2p on 2026-12-06. Verify before building on them.
   runtime the same way.
 * golem-p2p builds on a fork of iroh, set in `[patch.crates-io]`. A patch does
   not carry over to dependents: this workspace has to repeat it.
-* yagna uses cargo resolver 1 and Rust 1.97; golem-p2p needs Rust 1.91 and
+* yagna uses cargo resolver 1 and Rust 1.99; golem-p2p needs Rust 1.91 and
   edition 2024. No conflicting TLS or QUIC crates were found; about 76 crate
   names are new to yagna.
 

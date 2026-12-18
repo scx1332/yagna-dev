@@ -718,7 +718,8 @@ impl Proxy {
         let meta = ConnectionMeta::try_from(desc)?;
         let key = (&meta).proxy_key()?;
 
-        if let Some(mut conn) = { self.state.write().await.remotes.remove(&key) } {
+        let conn = self.state.write().await.remotes.remove(&key);
+        if let Some(mut conn) = conn {
             log::trace!("Closing channel for: {desc:?}");
             let _ = conn.sender.close().await;
         }

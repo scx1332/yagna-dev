@@ -180,7 +180,8 @@ impl Handle<'_> {
 impl Drop for Handle<'_> {
     fn drop(&mut self) {
         if let Handle::Process { monitor, waker, .. } = self {
-            if let Some(pid) = { waker.lock().unwrap().pid } {
+            let pid = waker.lock().unwrap().pid;
+            if let Some(pid) = pid {
                 let mut inner = monitor.inner.lock().unwrap();
                 inner.processes.remove(&pid);
                 inner.next_process.take();

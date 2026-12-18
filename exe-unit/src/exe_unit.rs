@@ -169,13 +169,12 @@ impl<R: Runtime> RuntimeRef<R> {
                 log::error!("Unable to report event: {:?}", e);
             }
 
-            let (return_code, message) = match {
-                if runtime_cmd.stateless() {
-                    self.exec_stateless(&runtime_cmd).await
-                } else {
-                    self.exec_stateful(runtime_cmd, &runtime, &transfers).await
-                }
-            } {
+            let executed = if runtime_cmd.stateless() {
+                self.exec_stateless(&runtime_cmd).await
+            } else {
+                self.exec_stateful(runtime_cmd, &runtime, &transfers).await
+            };
+            let (return_code, message) = match executed {
                 Ok(_) => (0, None),
                 Err(ref err) => match err {
                     Error::CommandExitCodeError(c) => (*c, Some(err.to_string())),

@@ -81,10 +81,8 @@ mod test {
 
         assert_eq!(
             ReleaseMessage::Available(&r).to_string(),
-            format!(
-                "New Yagna Version 0.6.1 'some code name' released 2015-10-13 is available! Update via \
-                `curl -sSf https://join.golem.network/as-provider | bash -` or `curl -sSf https://join.golem.network/as-requestor | bash -`"
-            )
+            "New Yagna Version 0.6.1 'some code name' released 2015-10-13 is available! Update via \
+            `curl -sSf https://join.golem.network/as-provider | bash -` or `curl -sSf https://join.golem.network/as-requestor | bash -`"
         );
     }
 }

@@ -293,7 +293,7 @@ mod test {
         type Result = MessageResult<Collect>;
 
         fn handle(&mut self, _msg: Collect, _ctx: &mut Context<Self>) -> Self::Result {
-            MessageResult(self.elapsed.drain(..).collect())
+            MessageResult(std::mem::take(&mut self.elapsed))
         }
     }
 
