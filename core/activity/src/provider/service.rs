@@ -244,6 +244,7 @@ async fn create_activity_gsb(
         activity::CreateResponse {
             activity_id,
             credentials,
+            endpoint: None,
         }
         .into()
     })

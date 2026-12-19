@@ -317,6 +317,37 @@ pub mod local {
         type Item = Vec<NodeId>;
         type Error = StatusError;
     }
+
+    /// What an ExeUnit needs to run its own endpoint. Where nothing answers
+    /// the call, the ExeUnit runs without an endpoint.
+    #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+    pub struct GetDataChannelConfig {}
+
+    impl RpcMessage for GetDataChannelConfig {
+        const ID: &'static str = "GetDataChannelConfig";
+        type Item = DataChannelConfig;
+        type Error = GenericNetError;
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct DataChannelConfig {
+        /// Relays: URLs, each optionally followed by `quic=PORT` or
+        /// `quic=off`.
+        pub relay_urls: Vec<String>,
+        /// Extra relay root certificates, PEM. Not a path: the ExeUnit need
+        /// not share a filesystem.
+        pub relay_ca_pem: Option<String>,
+        /// `auto` or `relay-only` (ExeUnit addresses are not shown to
+        /// requestors).
+        pub transport: String,
+        pub versions: Vec<u16>,
+        /// ExeUnits run an endpoint of their own for the requestor's calls
+        /// and register it before `Initialized`. Relays, CA and transport
+        /// above apply to it.
+        #[serde(default)]
+        pub exeunit_endpoint: bool,
+    }
 }
 
 /// For documentation check local::GsbPing
