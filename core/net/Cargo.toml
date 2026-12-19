@@ -18,6 +18,8 @@ packet-trace-enable = [
 [dependencies]
 ya-client-model.workspace = true
 ya-core-model = { workspace = true, features = ["net", "identity"] }
+# Relay items and the calls version of the ExeUnits' own endpoints
+ya-data-channel.workspace = true
 
 ya-relay-client = { workspace = true }
 
@@ -56,6 +58,8 @@ regex = { workspace = true }
 [dev-dependencies]
 ya-sb-proto = { workspace = true }
 ya-sb-router = { workspace = true }
+
+actix-rt = "2.7"
 
 env_logger = "0.7"
 serde = "1.0"

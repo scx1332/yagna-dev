@@ -179,6 +179,9 @@ pub async fn start_network(
         );
     }
 
+    // For the ExeUnits' own endpoints, apart from this net.
+    crate::exeunit_endpoint::bind_gsb();
+
     bind_local_bus(
         client.clone(),
         net::BUS_ID_UDP,
