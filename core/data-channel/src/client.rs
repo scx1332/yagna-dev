@@ -47,9 +47,12 @@ pub const PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 pub const BIND_WAIT: Duration = Duration::from_secs(10);
 /// Lifetime of the file endpoint's record.
 const RECORD_TTL: Duration = Duration::from_secs(3600);
-/// Lifetime of an ExeUnit endpoint's record: the requestor redials with
-/// it as long as the activity runs, and it is never republished.
-pub const CALLS_RECORD_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Lifetime of an ExeUnit endpoint's record. golem-p2p re-signs it a third
+/// of the way through (and when the endpoint's addresses change) and sends
+/// it to connected peers; the ExeUnit passes each one to the provider's
+/// yagna ([`DataEndpoint::watch_record`]), which gives the current one to a
+/// requestor that asks.
+pub const CALLS_RECORD_TTL: Duration = Duration::from_secs(3600);
 
 pub struct ClientConfig {
     /// Relays, as items of [`relay_configs`].
@@ -191,16 +194,22 @@ enum Serve {
     Calls(Arc<CallServer>),
 }
 
-async fn bind(cfg: ClientConfig, serve: Serve) -> Result<Endpoint, String> {
+impl Serve {
+    fn record_ttl(&self) -> Duration {
+        match self {
+            Serve::Refuse(_) => RECORD_TTL,
+            Serve::Calls(_) => CALLS_RECORD_TTL,
+        }
+    }
+}
+
+async fn bind(cfg: ClientConfig, serve: Serve, ttl: Duration) -> Result<Endpoint, String> {
     let signer = InMemorySigner::new();
     let me = signer.generate();
-    let ttl = match serve {
-        Serve::Refuse(_) => RECORD_TTL,
-        Serve::Calls(_) => CALLS_RECORD_TTL,
-    };
     let mut builder = Endpoint::builder(signer, Identities::new(me))
         .transport_mode(cfg.transport)
-        // Never published; the requestor gets it with the offer.
+        // Never published: the requestor gets it with the offer, and later
+        // ones over its connection or from the provider's yagna.
         .record_ttl(ttl)
         .max_connections(4)
         .connect_timeout(CONNECT_TIMEOUT)
@@ -309,19 +318,24 @@ impl DataEndpoint {
     /// Starts the runtime thread and binds in the background.
     pub fn start(cfg: ClientConfig) -> Result<Self, ClientError> {
         let refused = Arc::new(AtomicU64::new(0));
-        Self::start_with(cfg, Serve::Refuse(refused.clone()), refused)
+        let serve = Serve::Refuse(refused.clone());
+        let ttl = serve.record_ttl();
+        Self::start_with(cfg, serve, refused, ttl)
     }
 
     /// As [`DataEndpoint::start`], for an endpoint that serves the
     /// requestor's calls with `server` and opens nothing itself.
     pub fn start_serving(cfg: ClientConfig, server: Arc<CallServer>) -> Result<Self, ClientError> {
-        Self::start_with(cfg, Serve::Calls(server), Default::default())
+        let serve = Serve::Calls(server);
+        let ttl = serve.record_ttl();
+        Self::start_with(cfg, serve, Default::default(), ttl)
     }
 
     fn start_with(
         cfg: ClientConfig,
         serve: Serve,
         refused: Arc<AtomicU64>,
+        ttl: Duration,
     ) -> Result<Self, ClientError> {
         let (handle_tx, handle_rx) = std::sync::mpsc::sync_channel(1);
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -356,7 +370,7 @@ impl DataEndpoint {
         let peer = cfg.peer;
         let (state_tx, state) = watch::channel(BindState::Binding);
         rt.spawn(async move {
-            let state = match bind(cfg, serve).await {
+            let state = match bind(cfg, serve, ttl).await {
                 Ok(ep) => {
                     log::info!(
                         "Data channel: endpoint {} bound as {}",
@@ -406,6 +420,43 @@ impl DataEndpoint {
     /// `record_E`, once bound.
     pub async fn local_record(&self) -> Result<Vec<u8>, ClientError> {
         Ok(self.endpoint().await?.local_record().to_bytes().to_vec())
+    }
+
+    /// `record_E` now and after each time golem-p2p re-signs it: a third of
+    /// the way through its lifetime, and when the endpoint's addresses
+    /// change. Only the latest is kept. Closed when the endpoint closes.
+    pub async fn watch_record(&self) -> Result<watch::Receiver<Vec<u8>>, ClientError> {
+        use tokio::sync::broadcast::error::RecvError;
+        let ep = self.endpoint().await?;
+        let task = self.rt.spawn(async move {
+            // Subscribed first: no update is missed between the two.
+            let mut events = ep.subscribe();
+            let (tx, rx) = watch::channel(ep.local_record().to_bytes().to_vec());
+            tokio::spawn(async move {
+                loop {
+                    let event = tokio::select! {
+                        _ = tx.closed() => return,
+                        event = events.recv() => event,
+                    };
+                    let record = match event {
+                        Ok(Event::LocalRecordUpdated { record }) => record,
+                        Ok(_) => continue,
+                        // Some were missed; only the current one counts.
+                        Err(RecvError::Lagged(_)) => ep.local_record(),
+                        Err(RecvError::Closed) => return,
+                    };
+                    tx.send_if_modified(|current| {
+                        let changed = current.as_slice() != record.to_bytes();
+                        if changed {
+                            *current = record.to_bytes().to_vec();
+                        }
+                        changed
+                    });
+                }
+            });
+            rx
+        });
+        task.await.map_err(|_| ClientError::Closed)
     }
 
     /// Whether the peer has a connection open now (`false` while not bound).
@@ -866,6 +917,188 @@ async fn receive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exeunit::{CallScope, Limits};
+    use crate::gsb::{self, Reply};
+    use golem_p2p::record::MAX_CLOCK_SKEW;
+    use golem_p2p::store::RecordStore;
+    use ya_sb_proto::codec::GsbMessage;
+    use ya_service_bus::ResponseChunk;
+
+    fn loopback() -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], 0))
+    }
+
+    /// The requestor: a plain golem-p2p endpoint with a test identity and
+    /// no discovery.
+    async fn requestor() -> (NodeId, Endpoint) {
+        let signer = InMemorySigner::new();
+        let r = signer.generate();
+        let ep = Endpoint::builder(signer, Identities::new(r))
+            .transport_mode(TransportMode::DirectOnly)
+            .bind_addr(loopback())
+            .bind()
+            .await
+            .unwrap();
+        (r, ep)
+    }
+
+    /// An ExeUnit endpoint for the calls of `r` to `p`, without relays, as
+    /// the ExeUnit starts it but with a record lifetime of `ttl`. Every
+    /// call is answered with `[7]`.
+    fn exe_unit_endpoint(
+        r: NodeId,
+        p: NodeId,
+        transport: TransportMode,
+        ttl: Duration,
+    ) -> DataEndpoint {
+        let scope = CallScope {
+            requestor: r,
+            provider: p,
+            activity_id: "act".into(),
+        };
+        let (server, mut calls) = CallServer::new(scope, Limits::default());
+        tokio::spawn(async move {
+            while let Some(call) = calls.recv().await {
+                let _ = call.replies.send(Ok(ResponseChunk::Full(vec![7]))).await;
+            }
+        });
+        let cfg = ClientConfig {
+            relays: Vec::new(),
+            relay_ca_pem: None,
+            transport,
+            bind_addr: Some(loopback()),
+            peer: r,
+        };
+        DataEndpoint::start_with(cfg, Serve::Calls(server), Default::default(), ttl).unwrap()
+    }
+
+    /// One call of `r` on the endpoint `e`, as the requestor's yagna sends
+    /// it; returns the replies.
+    async fn call(ep: &Endpoint, r: NodeId, e: NodeId, p: NodeId) -> Vec<(Reply, bool)> {
+        let (mut send, mut recv) = ep.open_bi(e).await.unwrap();
+        let frame = gsb::encode_request(
+            r,
+            format!("/net/{p}/exeunit/act/GetRunningCommand"),
+            "1".into(),
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        send.write_all(&frame).await.unwrap();
+        send.finish().unwrap();
+        let buf = recv.read_to_end(1 << 20).await.unwrap();
+        let mut replies = Vec::new();
+        let mut at = 0;
+        while let Ok(Some(GsbMessage::CallReply(reply))) = gsb::decode_message(&buf[at..]) {
+            at += 4 + u32::from_be_bytes(buf[at..at + 4].try_into().unwrap()) as usize;
+            replies.push(gsb::reply_item(reply));
+        }
+        replies
+    }
+
+    fn answered(replies: &[(Reply, bool)]) -> bool {
+        matches!(replies, [(Ok(ResponseChunk::Full(d)), true)] if d == &[7])
+    }
+
+    /// Without relays the endpoint runs on direct paths only: the
+    /// requestor dials it from its record alone and its call is answered.
+    /// Relay-only without a relay does not bind, so the ExeUnit runs
+    /// without its endpoint.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn calls_without_relays() {
+        let (r, requestor) = requestor().await;
+        let p = NodeId::from_bytes([2; 20]);
+        let endpoint = exe_unit_endpoint(r, p, TransportMode::DirectAndRelay, CALLS_RECORD_TTL);
+        let record = VerifiedRecord::verify(&endpoint.local_record().await.unwrap()).unwrap();
+        assert!(record.relay_urls().is_empty());
+        assert!(record.has_addresses());
+        let lifetime = record
+            .expires_at()
+            .duration_since(SystemTime::now())
+            .unwrap();
+        assert!(lifetime > CALLS_RECORD_TTL - Duration::from_secs(60));
+        assert!(lifetime <= CALLS_RECORD_TTL);
+
+        requestor.record_store().insert(&record);
+        let replies = call(&requestor, r, record.default_id(), p).await;
+        assert!(answered(&replies), "{} replies", replies.len());
+        endpoint.close().await;
+
+        let relay_only = exe_unit_endpoint(r, p, TransportMode::RelayOnly, CALLS_RECORD_TTL);
+        match relay_only.local_record().await {
+            Err(ClientError::Endpoint(e)) => assert!(e.contains("relay"), "{e}"),
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+        requestor.close().await;
+    }
+
+    /// golem-p2p renews the record of an ExeUnit endpoint and sends it to
+    /// the connected requestor, whose store keeps it; once the first record
+    /// has expired the requestor redials with the renewed one.
+    ///
+    /// Slow, about 6 minutes: golem-p2p's shortest record lifetime is 60 s,
+    /// and a record counts as expired only 5 minutes (its allowance for
+    /// clock skew) after that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn renewed_record_reaches_the_peer() {
+        let (r, requestor) = requestor().await;
+        let p = NodeId::from_bytes([2; 20]);
+        let ttl = Duration::from_secs(60);
+        let endpoint = exe_unit_endpoint(r, p, TransportMode::DirectAndRelay, ttl);
+        let mut records = endpoint.watch_record().await.unwrap();
+        let first = VerifiedRecord::verify(&records.borrow_and_update()).unwrap();
+        let e = first.default_id();
+        requestor.record_store().insert(&first);
+        let conn = requestor.connect(e).await.unwrap();
+
+        // Re-signed a third of the way through its lifetime.
+        timeout(ttl, records.changed()).await.unwrap().unwrap();
+        let renewed = VerifiedRecord::verify(&records.borrow_and_update()).unwrap();
+        assert!(renewed.seq() > first.seq());
+        assert!(renewed.expires_at() > first.expires_at());
+        // The same endpoint: a voucher for the first record covers it.
+        assert_eq!(renewed.identities(), first.identities());
+        assert_eq!(renewed.endpoint_id(), first.endpoint_id());
+        assert_eq!(renewed.instance_id(), first.instance_id());
+
+        // The connected requestor got it.
+        let stored = async {
+            loop {
+                match requestor.record_store().resolve(&e) {
+                    Some(rec) if rec.seq() >= renewed.seq() => return rec,
+                    _ => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        };
+        let stored = timeout(Duration::from_secs(10), stored).await.unwrap();
+        assert!(stored.seq() > first.seq());
+
+        // Until the first record has expired.
+        let expired = first.expires_at() + MAX_CLOCK_SKEW + Duration::from_secs(1);
+        if let Ok(left) = expired.duration_since(SystemTime::now()) {
+            tokio::time::sleep(left).await;
+        }
+        assert!(VerifiedRecord::verify(first.to_bytes()).is_err());
+        // With the first record alone there is nothing to dial.
+        let old = RecordStore::new(16);
+        old.insert(&first);
+        assert!(old.resolve(&e).is_none());
+
+        // A new connection, from the store.
+        conn.close();
+        conn.closed().await;
+        let replies = call(&requestor, r, e, p).await;
+        assert!(answered(&replies), "{} replies", replies.len());
+        let redialed = requestor
+            .connections()
+            .into_iter()
+            .find(|c| !c.is_closed() && c.peer().contains(&e))
+            .unwrap();
+        assert!(redialed.peer().seq() > first.seq());
+
+        endpoint.close().await;
+        requestor.close().await;
+    }
 
     #[test]
     fn relay_items() {
