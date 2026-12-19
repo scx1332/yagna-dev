@@ -155,6 +155,24 @@ impl RpcMessage for GetUsage {
     type Error = RpcMessageError;
 }
 
+/// The current offer of the activity's ExeUnit endpoint: a new voucher and
+/// the endpoint's latest record, for the agreement's requestor whose
+/// stored record expired or whose redial failed. `None` if the activity
+/// has no endpoint (any more). A provider that does not know the call
+/// answers with a bus error; the requestor then keeps using the provider's
+/// yagna.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetEndpoint {
+    pub activity_id: String,
+}
+
+impl RpcMessage for GetEndpoint {
+    const ID: &'static str = "GetActivityEndpoint";
+    type Item = Option<DataChannelOffer>;
+    type Error = RpcMessageError;
+}
+
 /// Update remote network configuration
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -452,6 +470,29 @@ pub mod local {
         #[serde(rename_all = "camelCase")]
         Unavailable { reason: String },
     }
+
+    /// A new record of an endpoint registered with `RegisterEndpoint`:
+    /// golem-p2p re-signs it a third of the way through its lifetime and
+    /// when the endpoint's addresses change. The provider keeps the latest
+    /// for the requestor's `GetEndpoint`. The endpoint, its identity and
+    /// instance stay the same, so the voucher does too. Authorized by the
+    /// registration ID.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct UpdateEndpoint {
+        pub activity_id: String,
+        pub registration_id: String,
+        /// The endpoint's signed golem-p2p record; `None`: the endpoint
+        /// closed.
+        #[serde(default, with = "serde_bytes")]
+        pub record: Option<Vec<u8>>,
+    }
+
+    impl RpcMessage for UpdateEndpoint {
+        const ID: &'static str = "UpdateEndpoint";
+        type Item = ();
+        type Error = RpcMessageError;
+    }
 }
 
 /// Error message for activity service bus API.
@@ -693,6 +734,82 @@ mod tests {
                 assert_eq!(read, old, "compress {compress}");
                 let back: local::SetState = decode(&encode(&new, compress));
                 assert_eq!(back.endpoint_registration.as_deref(), Some("r1"));
+            }
+        }
+    }
+
+    /// `GetEndpoint` is new (an older provider answers it with a bus
+    /// error): its request and both forms of its answer read back, also
+    /// with keys a later version may add.
+    #[test]
+    fn get_endpoint_compat() {
+        /// A later requestor's request.
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LaterRequest {
+            activity_id: String,
+            max_age: u32,
+        }
+        /// A later provider's offer.
+        #[derive(Clone, Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LaterOffer {
+            #[serde(with = "serde_bytes")]
+            voucher: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            record: Vec<u8>,
+            versions: Vec<u16>,
+            relay_hint: String,
+        }
+
+        for compress in [false, true] {
+            let request = GetEndpoint {
+                activity_id: "a1".into(),
+            };
+            let back: GetEndpoint = decode(&encode(&request, compress));
+            assert_eq!(back, request);
+            let later = LaterRequest {
+                activity_id: "a1".into(),
+                max_age: 5,
+            };
+            let back: GetEndpoint = decode(&encode(&later, compress));
+            assert_eq!(back, request, "compress {compress}");
+
+            for answer in [Some(offer()), None] {
+                let back: Result<Option<DataChannelOffer>, RpcMessageError> =
+                    decode(&reply(answer.clone(), compress));
+                assert_eq!(back.unwrap(), answer, "compress {compress}");
+            }
+            let later = LaterOffer {
+                voucher: offer().voucher,
+                record: offer().record,
+                versions: offer().versions,
+                relay_hint: "relay".into(),
+            };
+            let back: Result<Option<DataChannelOffer>, RpcMessageError> =
+                decode(&reply(Some(later), compress));
+            assert_eq!(back.unwrap(), Some(offer()), "compress {compress}");
+            let back: Result<Option<DataChannelOffer>, RpcMessageError> = decode(&encode(
+                &Err::<Option<DataChannelOffer>, _>(RpcMessageError::Forbidden("no".into())),
+                compress,
+            ));
+            assert!(matches!(back, Err(RpcMessageError::Forbidden(_))));
+        }
+    }
+
+    /// `UpdateEndpoint` reads back with a record and without one (the
+    /// endpoint closed).
+    #[test]
+    fn update_endpoint_compat() {
+        for compress in [false, true] {
+            for record in [Some(vec![0xab; 300]), None] {
+                let msg = local::UpdateEndpoint {
+                    activity_id: "a1".into(),
+                    registration_id: "r1".into(),
+                    record,
+                };
+                let back: local::UpdateEndpoint = decode(&encode(&msg, compress));
+                assert_eq!(back, msg, "compress {compress}");
             }
         }
     }
