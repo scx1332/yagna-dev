@@ -8,10 +8,12 @@
 //! * The links of a requestor identity dial from a golem-p2p endpoint of
 //!   that identity alone, signed through the identity service: an ExeUnit
 //!   serves the agreement's requestor only. The endpoint is bound when the
-//!   first offer for that identity is admitted, has no discovery, publishes
-//!   nothing and serves nothing, and is closed [`LINGER`] after its last
-//!   link ended. A node that never admits an offer binds nothing and starts
-//!   nothing.
+//!   first offer for that identity is admitted, or when the activity
+//!   service asks for its record for a `Create` (`GetExeUnitLinkRecord`),
+//!   has no discovery, publishes nothing and serves nothing, and is closed
+//!   [`LINGER`] after its last link ended (or after it was bound, if no
+//!   link came). A node that never admits an offer nor is asked for a
+//!   record binds nothing and starts nothing.
 //! * The endpoints and the links run on a runtime of their own
 //!   ([`Requestor`]); GSB calls are made on the net thread.
 
@@ -27,10 +29,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 use ya_client_model::market::agreement::State as AgreementState;
 use ya_core_model::activity::{self, DataChannelOffer, GetEndpoint};
 use ya_core_model::market;
-use ya_core_model::net::local::{AdmitExeUnitEndpoint, DataChannelConfig};
+use ya_core_model::net::local::{AdmitExeUnitEndpoint, DataChannelConfig, GetExeUnitLinkRecord};
 use ya_core_model::net::{self, RemoteEndpoint};
 use ya_core_model::NodeId;
-use ya_data_channel::client::{relay_configs, relay_tls, CALLS_RECORD_TTL, CONNECT_TIMEOUT};
+use ya_data_channel::client::{
+    excluded_interfaces, relay_configs, relay_tls, Addresses, CALLS_RECORD_TTL, CONNECT_TIMEOUT,
+};
 use ya_data_channel::exeunit::CALLS_VERSION;
 use ya_data_channel::golem_p2p::iroh::endpoint::ConnectionError;
 use ya_data_channel::golem_p2p::{
@@ -68,6 +72,10 @@ const LOCAL_CALL: Duration = Duration::from_secs(5);
 const LINGER: Duration = Duration::from_secs(300);
 /// How often endpoints without links are looked for.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+/// How long a `Create` waits for the record of an endpoint being bound.
+/// Without relays a bind takes milliseconds; with relays golem-p2p waits up
+/// to 3 s for one before it signs the first record.
+const RECORD_WAIT: Duration = Duration::from_secs(2);
 
 /// The links' endpoints and runtime, once an offer was admitted.
 static REQUESTOR: Mutex<Option<Arc<Requestor>>> = Mutex::new(None);
@@ -89,6 +97,7 @@ pub(super) struct Config {
     relays: Vec<String>,
     relay_ca_pem: Option<String>,
     transport: TransportMode,
+    addresses: Addresses,
 }
 
 impl Config {
@@ -100,6 +109,7 @@ impl Config {
                 "relay-only" => TransportMode::RelayOnly,
                 _ => TransportMode::DirectAndRelay,
             },
+            addresses: Addresses::named(&answer.addresses),
         }
     }
 }
@@ -153,9 +163,20 @@ fn check_offer(
     Ok((voucher, record))
 }
 
-/// Answers `AdmitExeUnitEndpoint` and `RevokeExeUnitEndpoint`. `config`
-/// is `Err` when ExeUnit endpoints are off: every offer is refused.
+/// Answers `AdmitExeUnitEndpoint`, `RevokeExeUnitEndpoint` and
+/// `GetExeUnitLinkRecord`. `config` is `Err` when ExeUnit endpoints are
+/// off: every offer is refused, and no record given.
 pub(super) fn bind(config: Result<Config, String>) {
+    let records = config.clone().ok();
+    let _ = typed::bind(net::local::BUS_ID, move |msg: GetExeUnitLinkRecord| {
+        let config = records.clone();
+        async move {
+            Ok(match config {
+                Some(config) => link_record(&config, msg.requestor_id).await,
+                None => Vec::new(),
+            })
+        }
+    });
     let _ = typed::bind(net::local::BUS_ID, move |msg: AdmitExeUnitEndpoint| {
         let admitted = admit(config.as_ref().map_err(String::as_str), &msg);
         if let Err(e) = &admitted {
@@ -186,6 +207,18 @@ fn admit(config: Result<&Config, &str>, msg: &AdmitExeUnitEndpoint) -> Result<()
     requestor(config)?.add_link(msg, &voucher, record, false)
 }
 
+/// Requestor side, on the net thread: the record of the endpoint of `r`'s
+/// links for a `Create`, the endpoint bound now if it is not.
+async fn link_record(config: &Config, r: NodeId) -> Vec<u8> {
+    match requestor(config) {
+        Ok(requestor) => requestor.record(r).await,
+        Err(e) => {
+            log::debug!("Net: no record of the ExeUnit links as {r}: {e}");
+            Vec::new()
+        }
+    }
+}
+
 /// Requestor side: the activity is over. Whether it had a link.
 fn revoke(activity_id: &str) -> bool {
     let requestor = lock(&REQUESTOR).clone();
@@ -211,10 +244,20 @@ pub(super) fn link_for(caller: NodeId, remote: NodeId, address: &str) -> Option<
 /// The counters, with the links and endpoints there are now.
 pub(super) fn snapshot() -> LinkCounters {
     let mut counters = COUNTERS.snapshot();
-    if let Some(r) = lock(&REQUESTOR).clone() {
+    // Not one whose net thread is gone (in tests, each runs its own).
+    let requestor = lock(&REQUESTOR).clone();
+    if let Some(r) = requestor.filter(|r| !r.local.is_closed()) {
         counters.links = r.links.len();
         counters.connected = r.links.connected();
-        counters.endpoints = lock(&r.nodes).len();
+        let nodes = lock(&r.nodes);
+        counters.endpoints = nodes.len();
+        counters.refused_attempts = nodes
+            .values()
+            .map(|node| match &*node.state.borrow() {
+                BindState::Bound(ep) => ep.stats().handshakes_failed,
+                _ => 0,
+            })
+            .sum();
     }
     counters
 }
@@ -442,6 +485,34 @@ impl Requestor {
         rx
     }
 
+    /// The record of the endpoint of `r`, for a `Create` to a provider whose
+    /// ExeUnits open their NAT toward it. Empty if the endpoint is not bound
+    /// within [`RECORD_WAIT`], or its record lists no direct address
+    /// (nothing to open toward). One bound here that no link uses is closed
+    /// [`LINGER`] later, as any other.
+    async fn record(&self, r: NodeId) -> Vec<u8> {
+        let ep = match tokio::time::timeout(RECORD_WAIT, bound(self.node(r))).await {
+            Ok(Ok(ep)) => ep,
+            Ok(Err(e)) => {
+                log::debug!("Net: no record of the ExeUnit links as {r}: {e}");
+                return Vec::new();
+            }
+            Err(_) => {
+                log::debug!(
+                    "Net: endpoint of the ExeUnit links as {r} not bound within {} s; `Create` goes without its record",
+                    RECORD_WAIT.as_secs()
+                );
+                return Vec::new();
+            }
+        };
+        let record = ep.local_record();
+        if record.record().direct_addrs.is_empty() {
+            log::debug!("Net: endpoint of the ExeUnit links as {r} has no direct address");
+            return Vec::new();
+        }
+        record.to_bytes().to_vec()
+    }
+
     /// Endpoints whose identity has had no link for [`LINGER`], taken out
     /// to be closed.
     fn idle_endpoints(&self, now: Instant) -> Vec<Endpoint> {
@@ -530,6 +601,9 @@ async fn bind_endpoint(config: &Config, signer: GsbSigner, r: NodeId) -> Result<
     }
     if let Some(pem) = &config.relay_ca_pem {
         builder = builder.relay_tls(relay_tls(pem)?);
+    }
+    for pattern in excluded_interfaces(config.addresses).await {
+        builder = builder.exclude_interface(pattern);
     }
     let ep = builder.bind().await.map_err(|e| e.to_string())?;
     tokio::spawn(serve_nothing(ep.clone()));
@@ -1032,6 +1106,60 @@ mod tests {
             ..k.offer()
         };
         assert!(check_offer(&msg, now).is_err());
+    }
+
+    /// An endpoint that never had a link, as one bound for the record of a
+    /// `Create` that got no endpoint, is closed once idle for [`LINGER`].
+    #[tokio::test]
+    async fn endpoint_without_links_closed() {
+        let (sign, _) = mpsc::channel(1);
+        let (local, _) = mpsc::channel(1);
+        let requestor = Requestor {
+            rt: Handle::current(),
+            config: Config::of(&super::super::config_answer(&Default::default()).unwrap()),
+            signer: GsbSigner::new(sign),
+            local,
+            nodes: Default::default(),
+            links: Default::default(),
+            stop: Mutex::new(None),
+        };
+        let signer = InMemorySigner::new();
+        let r = signer.generate();
+        let ep = Endpoint::builder(signer, Identities::new(r))
+            .transport_mode(TransportMode::DirectOnly)
+            .bind_addr(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .bind()
+            .await
+            .unwrap();
+        let (_tx, state) = watch::channel(BindState::Bound(ep.clone()));
+        let node = Node { state, idle: None };
+        lock(&requestor.nodes).insert(super::super::from_p2p(r), node);
+        // The first sweep that sees it idle starts its time.
+        let now = Instant::now();
+        assert!(requestor.idle_endpoints(now).is_empty());
+        let almost = now + LINGER - Duration::from_secs(1);
+        assert!(requestor.idle_endpoints(almost).is_empty());
+        let closing = requestor.idle_endpoints(now + LINGER);
+        assert_eq!(closing.len(), 1);
+        assert_eq!(closing[0].endpoint_id(), ep.endpoint_id());
+        assert!(lock(&requestor.nodes).is_empty());
+        ep.close().await;
+    }
+
+    /// The endpoints list the addresses the setting says; anything but
+    /// `all` (an older answer has none) is `public`.
+    #[test]
+    fn addresses_of_the_answer() {
+        let mut answer = super::super::config_answer(&Default::default()).unwrap();
+        assert_eq!(Config::of(&answer).addresses, Addresses::Public);
+        for (name, addresses) in [
+            ("all", Addresses::All),
+            ("", Addresses::Public),
+            ("lan", Addresses::Public),
+        ] {
+            answer.addresses = name.into();
+            assert_eq!(Config::of(&answer).addresses, addresses, "{name}");
+        }
     }
 
     /// Switched off, or a bad offer: refused before anything is started.

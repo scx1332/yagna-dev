@@ -15,6 +15,10 @@
 //! [`ExeUnitEndpoint`] is all the rest of the ExeUnit uses. Not in SGX
 //! builds: there the requestor's calls are encrypted for the provider's
 //! yagna.
+//!
+//! The offer says so ([`offer_versions`], `offer-template`): requestors
+//! then send their record in `Create`, and the provider's yagna passes it
+//! on at the registration.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -29,12 +33,13 @@ use tokio::sync::watch;
 use ya_client_model::NodeId;
 use ya_core_model::activity::local::{RegisterEndpoint, RegisterEndpointResult, UpdateEndpoint};
 use ya_core_model::net;
-use ya_core_model::net::local::GetDataChannelConfig;
-use ya_data_channel::client::{ClientConfig, DataEndpoint};
+use ya_core_model::net::local::{DataChannelConfig, GetDataChannelConfig};
+use ya_data_channel::client::{Addresses, ClientConfig, DataEndpoint};
 use ya_data_channel::exeunit::{
     dispatch_local, CallScope, CallServer, CallStats, Limits, CALLS_VERSION,
 };
-use ya_data_channel::golem_p2p::TransportMode;
+use ya_data_channel::golem_p2p::record::NodeRecord;
+use ya_data_channel::golem_p2p::{TransportMode, VerifiedRecord};
 use ya_service_bus::{typed as bus, RpcEndpoint};
 
 use crate::message::Shutdown;
@@ -50,6 +55,9 @@ const CONNECT_WITHIN: Duration = Duration::from_secs(60);
 /// A record update to the provider's yagna; the next one does not wait
 /// longer.
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
+/// `offer-template` waits this long for the provider's yagna to say
+/// whether ExeUnit endpoints are on.
+const OFFER_CONFIG_WAIT: Duration = Duration::from_secs(2);
 
 fn to_p2p(id: NodeId) -> ya_data_channel::NodeId {
     ya_data_channel::NodeId::from_bytes(id.into_array())
@@ -64,6 +72,53 @@ struct Registration {
     id: String,
     /// The record registered; later ones are passed on.
     record: Vec<u8>,
+    /// With the requestor's record: the addresses the NAT was opened
+    /// toward (none when this endpoint is behind no NAT).
+    nat_opened: Option<usize>,
+}
+
+/// Whether this ExeUnit's endpoint is switched off ([`KILL_SWITCH`]).
+fn killed() -> bool {
+    std::env::var(KILL_SWITCH).is_ok_and(|v| v.eq_ignore_ascii_case("off"))
+}
+
+/// The versions of the calls protocol for the offer
+/// (`ya_data_channel::exeunit::OFFER_PROPERTY`), if this ExeUnit will run
+/// an endpoint: not in an SGX build, nor with [`KILL_SWITCH`], nor when the
+/// provider's yagna has ExeUnit endpoints off (`YA_EXEUNIT_ENDPOINT`), does
+/// not know the call or does not answer within [`OFFER_CONFIG_WAIT`].
+pub async fn offer_versions() -> Option<Vec<u16>> {
+    if cfg!(feature = "sgx") || killed() {
+        return None;
+    }
+    let config = bus::service(net::local::BUS_ID).send(GetDataChannelConfig {});
+    let config = match tokio::time::timeout(OFFER_CONFIG_WAIT, config).await {
+        Ok(Ok(Ok(config))) => Some(config),
+        _ => None,
+    };
+    versions_offered(cfg!(feature = "sgx"), killed(), config.as_ref())
+}
+
+fn versions_offered(
+    sgx: bool,
+    killed: bool,
+    config: Option<&DataChannelConfig>,
+) -> Option<Vec<u16>> {
+    if sgx || killed {
+        return None;
+    }
+    let config = config.filter(|c| c.exeunit_endpoint)?;
+    config
+        .versions
+        .contains(&CALLS_VERSION)
+        .then(|| vec![CALLS_VERSION])
+}
+
+/// Whether a requestor could reach an endpoint with `record`: through an
+/// address or a relay. Without relays and with public addresses only, an
+/// endpoint behind a NAT has neither.
+fn reachable(record: &NodeRecord) -> bool {
+    !record.direct_addrs.is_empty() || !record.relay_urls.is_empty()
 }
 
 /// The endpoint, from its start to the `Initialized` report and after.
@@ -97,7 +152,7 @@ impl ExeUnitEndpoint {
         }
         let (activity_id, report_url) = (activity_id?, report_url?);
         let (requestor, provider) = (requestor?, provider?);
-        if std::env::var(KILL_SWITCH).is_ok_and(|v| v.eq_ignore_ascii_case("off")) {
+        if killed() {
             log::info!("ExeUnit endpoint disabled by {KILL_SWITCH}");
             return None;
         }
@@ -110,7 +165,12 @@ impl ExeUnitEndpoint {
             let setup = set_up(activity, url, requestor, provider, slot.clone(), served);
             let reason = match tokio::time::timeout_at(deadline, setup).await {
                 Ok(Ok(registration)) => {
-                    log::info!("ExeUnit endpoint registered");
+                    match registration.nat_opened {
+                        Some(n) if n > 0 => log::info!(
+                            "ExeUnit endpoint registered, NAT opened toward the requestor ({n} addresses)"
+                        ),
+                        _ => log::info!("ExeUnit endpoint registered"),
+                    }
                     return Some(registration);
                 }
                 Ok(Err(reason)) => reason,
@@ -234,6 +294,7 @@ async fn set_up(
             relay_ca_pem: config.relay_ca_pem,
             transport,
             bind_addr: None,
+            addresses: Addresses::named(&config.addresses),
             peer: to_p2p(requestor),
         },
         server,
@@ -242,6 +303,10 @@ async fn set_up(
     let endpoint = Rc::new(endpoint);
     *slot.borrow_mut() = Some(endpoint.clone());
     let record = endpoint.local_record().await.map_err(|e| e.to_string())?;
+    let verified = VerifiedRecord::verify(&record).map_err(|e| e.to_string())?;
+    if !reachable(verified.record()) {
+        return Err("no address and no relay in its record".into());
+    }
 
     let registered = bus::service(&report_url)
         .send(RegisterEndpoint {
@@ -260,15 +325,22 @@ async fn set_up(
         // The provider's yagna does not know the call.
         Err(e) => return Err(e.to_string()),
     };
+    let mut nat_opened = None;
     if !requestor_record.is_empty() {
         match endpoint.open_nat_to(&requestor_record).await {
-            Ok(0) => {}
-            Ok(n) => log::debug!("ExeUnit endpoint: NAT opened toward {n} addresses"),
+            Ok(n) => {
+                log::debug!("ExeUnit endpoint: NAT opened toward {n} addresses");
+                nat_opened = Some(n);
+            }
             // The requestor's dial may still get through.
             Err(e) => log::debug!("ExeUnit endpoint: NAT not opened: {e}"),
         }
     }
-    Ok(Registration { id, record })
+    Ok(Registration {
+        id,
+        record,
+        nat_opened,
+    })
 }
 
 /// Passes each renewed record of the endpoint to the provider's yagna, and
@@ -394,6 +466,9 @@ mod tests {
             transport: transport.into(),
             versions: vec![CALLS_VERSION],
             exeunit_endpoint,
+            // The setup runs on one machine, which may have no public
+            // address.
+            addresses: "all".into(),
         }
     }
 
@@ -466,6 +541,101 @@ mod tests {
         }
         endpoint.close().await;
         (registration, waited)
+    }
+
+    /// The offer has the versions only where the endpoint will run: not in
+    /// an SGX build, not with the kill switch, not when the provider's yagna
+    /// has ExeUnit endpoints off, does not know the call or has no version
+    /// in common.
+    #[test]
+    fn versions_in_the_offer() {
+        let on = config("auto", true);
+        let offered = versions_offered;
+        assert_eq!(offered(false, false, Some(&on)), Some(vec![CALLS_VERSION]));
+        assert_eq!(offered(true, false, Some(&on)), None);
+        assert_eq!(offered(false, true, Some(&on)), None);
+        assert_eq!(offered(false, false, Some(&config("auto", false))), None);
+        assert_eq!(offered(false, false, None), None);
+        let other = DataChannelConfig {
+            versions: vec![1],
+            ..on
+        };
+        assert_eq!(offered(false, false, Some(&other)), None);
+    }
+
+    /// An endpoint is registered only if a requestor could reach it.
+    #[test]
+    fn reachable_records() {
+        let record =
+            |direct_addrs: Vec<std::net::SocketAddr>, relay_urls: Vec<String>| NodeRecord {
+                version: ya_data_channel::golem_p2p::record::RECORD_VERSION,
+                seq: 1,
+                expires_at: 0,
+                instance_id: [1; 16],
+                endpoint_id: [2; 32],
+                default_id: to_p2p(node(1)),
+                identities: vec![to_p2p(node(1))],
+                relay_urls,
+                direct_addrs,
+            };
+        let relay = || vec!["https://relay.example/".to_string()];
+        let addr = || vec!["203.0.113.7:1234".parse().unwrap()];
+        assert!(reachable(&record(addr(), Vec::new())));
+        assert!(reachable(&record(Vec::new(), relay())));
+        assert!(!reachable(&record(Vec::new(), Vec::new())));
+    }
+
+    /// `offer-template` asks the provider's yagna: the property is there
+    /// with ExeUnit endpoints on, and not with them off, without an answer
+    /// (bounded), or with the kill switch. It goes into the template after
+    /// the runtime's, which cannot set it.
+    #[cfg(unix)]
+    #[serial_test::serial]
+    async fn capability_in_the_offer_template() {
+        use crate::exe_unit::ExeUnit;
+        use crate::runtime::process::RuntimeProcess;
+        use std::os::unix::fs::PermissionsExt;
+        use ya_data_channel::exeunit::OFFER_PROPERTY;
+
+        no_router();
+        let report_url = "/local/test-endpoint/offer";
+        provider(report_url, Answer::Is(config("auto", true)), Answer::Fails);
+        let expected = (!cfg!(feature = "sgx")).then(|| vec![CALLS_VERSION]);
+        assert_eq!(offer_versions().await, expected);
+        std::env::set_var(KILL_SWITCH, "off");
+        assert_eq!(offer_versions().await, None);
+        std::env::remove_var(KILL_SWITCH);
+        for net in [
+            Answer::Is(config("auto", false)),
+            Answer::Fails,
+            Answer::Hangs,
+        ] {
+            provider(report_url, net, Answer::Fails);
+            let asked = Instant::now();
+            assert_eq!(offer_versions().await, None);
+            assert!(asked.elapsed() < OFFER_CONFIG_WAIT + Duration::from_secs(1));
+        }
+
+        // A runtime whose template would claim the endpoint.
+        let dir = tempdir::TempDir::new("offer-template").unwrap();
+        let runtime = dir.path().join("runtime");
+        let template = format!(
+            r#"{{"properties":{{"golem.runtime.name":"fake","{OFFER_PROPERTY}":[9]}},"constraints":""}}"#
+        );
+        std::fs::write(&runtime, format!("#!/bin/sh\necho '{template}'\n")).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let property = |versions: Option<Vec<u16>>| {
+            let template =
+                ExeUnit::<RuntimeProcess>::offer_template(runtime.clone(), vec![], versions);
+            let template = template.unwrap();
+            assert_eq!(template.property("golem.runtime.name").unwrap(), "fake");
+            template.property(OFFER_PROPERTY).cloned()
+        };
+        assert_eq!(
+            property(Some(vec![CALLS_VERSION])),
+            Some(serde_json::json!([2]))
+        );
+        assert_eq!(property(None), None);
     }
 
     /// What the setup does in each case, and how long `Initialized` waits
@@ -566,6 +736,7 @@ mod tests {
         let registration = Registration {
             id: "r1".into(),
             record: vec![1],
+            nat_opened: None,
         };
         let passing = tokio::task::spawn_local(pass_on(rx, report_url, "act", registration));
         tokio::task::yield_now().await;
@@ -800,11 +971,12 @@ mod tests {
     }
 
     /// The ExeUnit's endpoint with the provider's real activity service
-    /// and the net's answer without a relay: registered before
-    /// `Initialized`, offered in the `Create` answer, dialed by a requestor
-    /// from the offer's record alone (no discovery), its call answered on
-    /// the ExeUnit's local bus; the current offer for the requestor, until
-    /// the activity ends.
+    /// and the net's answer without a relay: the requestor's record of
+    /// `Create` reaches it at the registration (it opens no NAT, behind none
+    /// here); registered before `Initialized`, offered in the `Create`
+    /// answer, dialed by a requestor from the offer's record alone (no
+    /// discovery), its call answered on the ExeUnit's local bus; the
+    /// current offer for the requestor, until the activity ends.
     #[serial_test::serial]
     async fn link_with_the_provider() {
         no_router();
@@ -829,7 +1001,10 @@ mod tests {
             let signature = key.sign_blocking(to_p2p(msg.node_id), &digest).unwrap();
             async move { Ok(signature.as_bytes().to_vec()) }
         });
-        ya_net::exeunit_endpoint::bind(&ya_net::exeunit_endpoint::Settings::default());
+        ya_net::exeunit_endpoint::bind(&ya_net::exeunit_endpoint::Settings {
+            exeunit_endpoint_addresses: ya_net::exeunit_endpoint::Addresses::All,
+            ..Default::default()
+        });
         let db = ya_persistence::executor::DbExecutor::in_memory(&format!(
             "exe-unit-endpoint-{}",
             hex::encode(rand::random::<[u8; 8]>())
@@ -841,8 +1016,12 @@ mod tests {
             .await
             .unwrap();
 
-        // The requestor creates the activity; the provider starts the
-        // ExeUnit for it.
+        // The requestor creates the activity, with the record of its
+        // endpoint; the provider starts the ExeUnit for it.
+        let requestor = Endpoint::builder(signer.clone(), Identities::new(r_p2p))
+            .bind()
+            .await
+            .unwrap();
         let create = tokio::task::spawn_local(bus::service(activity::BUS_ID).send_as(
             r,
             activity::Create {
@@ -850,6 +1029,7 @@ mod tests {
                 agreement_id: "agreement".into(),
                 timeout: Some(30.0),
                 requestor_pub_key: None,
+                requestor_record: requestor.local_record().to_bytes().to_vec(),
             },
         ));
         let activity_id = loop {
@@ -874,6 +1054,8 @@ mod tests {
         );
         let registration = endpoint.take_registration();
         assert!(registration.is_some());
+        let nat_opened = endpoint.registered.borrow().as_ref().unwrap().nat_opened;
+        assert_eq!(nat_opened, Some(0));
         bus::service(activity::local::BUS_ID)
             .send(SetActivityState {
                 endpoint_registration: registration,
@@ -909,10 +1091,6 @@ mod tests {
                 Ok(Vec::new())
             },
         );
-        let requestor = Endpoint::builder(signer.clone(), Identities::new(r_p2p))
-            .bind()
-            .await
-            .unwrap();
         requestor.record_store().insert(&record);
         let body = ya_service_bus::serialization::to_vec(&activity::GetRunningCommand {
             activity_id: activity_id.clone(),

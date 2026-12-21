@@ -81,8 +81,17 @@ impl<R: Runtime> ExeUnit<R> {
         }
     }
 
-    pub fn offer_template(binary: PathBuf, args: Vec<String>) -> crate::Result<OfferTemplate> {
+    /// The supervisor's template with the runtime's patched in. The
+    /// versions of the ExeUnit's endpoint (`endpoint::offer_versions`) go
+    /// in last, or the property is left out: only the supervisor knows
+    /// whether it runs one.
+    pub fn offer_template(
+        binary: PathBuf,
+        args: Vec<String>,
+        endpoint_versions: Option<Vec<u16>>,
+    ) -> crate::Result<OfferTemplate> {
         use crate::runtime::process::RuntimeProcess;
+        use ya_data_channel::exeunit::OFFER_PROPERTY;
 
         let runtime_template = RuntimeProcess::offer_template(binary, args)?;
         let supervisor_template = OfferTemplate::new(serde_json::json!({
@@ -92,7 +101,16 @@ impl<R: Runtime> ExeUnit<R> {
             "golem.activity.caps.deploy.report-progress": true,
         }));
 
-        Ok(supervisor_template.patch(runtime_template))
+        let mut template = supervisor_template.patch(runtime_template);
+        match endpoint_versions {
+            Some(versions) => template.set_property(OFFER_PROPERTY, serde_json::json!(versions)),
+            None => {
+                if let Some(properties) = template.properties.as_object_mut() {
+                    properties.remove(OFFER_PROPERTY);
+                }
+            }
+        }
+        Ok(template)
     }
 
     pub fn test(binary: PathBuf, args: Vec<String>) -> crate::Result<std::process::Output> {

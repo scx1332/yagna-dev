@@ -5,7 +5,10 @@
 //! `Initialized`, an ExeUnit registers its endpoint; the provider identity
 //! vouches for it and keeps the offer. The offer goes into the `Create`
 //! answer only if the `Initialized` report repeats the registration ID;
-//! otherwise it is dropped (the ExeUnit gave up on its endpoint).
+//! otherwise it is dropped (the ExeUnit gave up on its endpoint). The
+//! requestor's record of the `Create` (if it sent one) is kept from before
+//! the ExeUnit is started until it registers, and goes to it in the
+//! answer: the ExeUnit opens its NAT toward it.
 //!
 //! While the endpoint runs, the ExeUnit passes each renewed record
 //! (`/local/activity/UpdateEndpoint`); the provider keeps the latest until
@@ -14,11 +17,14 @@
 //! Nothing here fails an activity: without the endpoint, calls take the
 //! provider's yagna.
 //!
-//! Requestor side: the offer of a `Create` answer goes to the net
-//! (`AdmitExeUnitEndpoint`), which checks it and keeps a link to the
-//! ExeUnit for the allowlisted calls of the activity; destroying the
-//! activity drops the link (`RevokeExeUnitEndpoint`). Without a link the
-//! calls go through the provider's yagna, as before.
+//! Requestor side: to a provider whose offer says its ExeUnits open their
+//! NAT ([`OFFER_PROPERTY`]), `Create` carries the record of the endpoint
+//! the link will dial from (`GetExeUnitLinkRecord`). The offer of a
+//! `Create` answer goes to the net (`AdmitExeUnitEndpoint`), which checks
+//! it and keeps a link to the ExeUnit for the allowlisted calls of the
+//! activity; destroying the activity drops the link
+//! (`RevokeExeUnitEndpoint`). Without a link the calls go through the
+//! provider's yagna, as before.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -31,10 +37,10 @@ use ya_client_model::NodeId;
 use ya_core_model::activity::local::{RegisterEndpoint, RegisterEndpointResult, UpdateEndpoint};
 use ya_core_model::activity::{self, DataChannelOffer, GetEndpoint, RpcMessageError};
 use ya_core_model::net::local::{
-    AdmitExeUnitEndpoint, GetDataChannelConfig, RevokeExeUnitEndpoint,
+    AdmitExeUnitEndpoint, GetDataChannelConfig, GetExeUnitLinkRecord, RevokeExeUnitEndpoint,
 };
 use ya_core_model::{identity, net};
-use ya_data_channel::exeunit::CALLS_VERSION;
+use ya_data_channel::exeunit::{CALLS_VERSION, OFFER_PROPERTY};
 use ya_data_channel::golem_p2p::VerifiedRecord;
 use ya_data_channel::voucher::{SignedVoucher, Voucher, VOUCHER_LIFETIME};
 use ya_persistence::executor::DbExecutor;
@@ -52,8 +58,18 @@ const MAX_OFFERS: usize = 4096;
 const OFFER_TTL: Duration = VOUCHER_LIFETIME;
 /// Each local call while registering; creation does not wait longer.
 const LOCAL_CALL: Duration = Duration::from_secs(2);
+/// Requestors' records kept at once for ExeUnits to come; more are not
+/// kept.
+const MAX_REQUESTOR_RECORDS: usize = 1024;
+/// A requestor's record not taken by then is dropped: the ExeUnit
+/// registers within seconds of its start.
+const REQUESTOR_RECORD_TTL: Duration = Duration::from_secs(300);
+/// The requestor's call for its record; the net waits up to 2 s for an
+/// endpoint being bound.
+const RECORD_CALL: Duration = Duration::from_secs(3);
 
 static OFFERS: LazyLock<Offers> = LazyLock::new(Offers::default);
+static REQUESTOR_RECORDS: LazyLock<RequestorRecords> = LazyLock::new(Default::default);
 
 pub fn bind_gsb(db: &DbExecutor) {
     ServiceBinder::new(activity::local::BUS_ID, db, ())
@@ -295,9 +311,83 @@ impl Offers {
     }
 }
 
+/// Requestors' records of `Create`, by activity, until the ExeUnit
+/// registers.
+#[derive(Default)]
+struct RequestorRecords(Mutex<HashMap<String, (Vec<u8>, Instant)>>);
+
+impl RequestorRecords {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Vec<u8>, Instant)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keeps `record` for the activity; `false` if as many as allowed are
+    /// kept and none is too old.
+    fn keep(&self, activity_id: &str, record: Vec<u8>, now: Instant) -> bool {
+        let mut map = self.lock();
+        if map.len() >= MAX_REQUESTOR_RECORDS {
+            map.retain(|_, (_, since)| now.duration_since(*since) < REQUESTOR_RECORD_TTL);
+            if map.len() >= MAX_REQUESTOR_RECORDS {
+                return false;
+            }
+        }
+        map.insert(activity_id.to_string(), (record, now));
+        true
+    }
+
+    /// The record for the ExeUnit's registration, once; none if too old.
+    fn take(&self, activity_id: &str, now: Instant) -> Option<Vec<u8>> {
+        let (record, since) = self.lock().remove(activity_id)?;
+        (now.duration_since(since) < REQUESTOR_RECORD_TTL).then_some(record)
+    }
+
+    fn forget(&self, activity_id: &str) {
+        self.lock().remove(activity_id);
+    }
+}
+
+/// Why a requestor's record of `Create` is not of use, if it is not: it
+/// must verify (which also bounds its size, `MAX_RECORD_SIZE`) and list
+/// the agreement's requestor.
+fn check_requestor_record(record: &[u8], requestor: NodeId) -> Result<(), String> {
+    let record = VerifiedRecord::verify(record).map_err(|e| e.to_string())?;
+    if !record.contains(&to_p2p(requestor)) {
+        return Err(format!("it does not list the requestor {requestor}"));
+    }
+    Ok(())
+}
+
+/// Provider, in `Create` before the ExeUnit is started: keeps the
+/// requestor's record for the ExeUnit's registration. One that is not of
+/// use is ignored, with a log line; `Create` goes on as without it.
+pub(crate) fn keep_requestor_record(activity_id: &str, agreement: &Agreement, record: Vec<u8>) {
+    keep_record_in(&REQUESTOR_RECORDS, activity_id, agreement, record)
+}
+
+fn keep_record_in(
+    records: &RequestorRecords,
+    activity_id: &str,
+    agreement: &Agreement,
+    record: Vec<u8>,
+) {
+    if record.is_empty() {
+        return;
+    }
+    match check_requestor_record(&record, *agreement.requestor_id()) {
+        Ok(()) if records.keep(activity_id, record, Instant::now()) => {}
+        Ok(()) => log::info!(
+            "Requestor record of activity {activity_id} not kept: {MAX_REQUESTOR_RECORDS} kept already"
+        ),
+        Err(e) => log::info!("Requestor record of activity {activity_id} ignored: {e}"),
+    }
+}
+
 /// Provider: the state an ExeUnit reports, before it is stored (so that
 /// `Create`, which waits for `Initialized`, finds the offer confirmed).
 pub(crate) fn on_state(activity_id: &str, state: State, registration: Option<&str>) {
+    if state == State::Terminated {
+        REQUESTOR_RECORDS.forget(activity_id);
+    }
     OFFERS.on_state(activity_id, state, registration)
 }
 
@@ -308,6 +398,7 @@ pub(crate) fn take_offer(activity_id: &str) -> Option<DataChannelOffer> {
 
 /// Provider: `Create` failed.
 pub(crate) fn forget(activity_id: &str) {
+    REQUESTOR_RECORDS.forget(activity_id);
     OFFERS.forget(activity_id)
 }
 
@@ -381,7 +472,7 @@ async fn register_endpoint_gsb(
     msg: RegisterEndpoint,
 ) -> RpcMessageResult<RegisterEndpoint> {
     let activity_id = msg.activity_id.clone();
-    let result = register_endpoint(&db, &OFFERS, msg).await;
+    let result = register_endpoint(&db, &OFFERS, &REQUESTOR_RECORDS, msg).await;
     match &result {
         Ok(RegisterEndpointResult::Registered { .. }) => {
             log::info!("ExeUnit endpoint of activity {activity_id} registered")
@@ -397,8 +488,13 @@ async fn register_endpoint_gsb(
 async fn register_endpoint(
     db: &DbExecutor,
     offers: &Offers,
+    records: &RequestorRecords,
     msg: RegisterEndpoint,
 ) -> Result<RegisterEndpointResult, RpcMessageError> {
+    // Used by the first registration only, whatever its outcome.
+    let requestor_record = records
+        .take(&msg.activity_id, Instant::now())
+        .unwrap_or_default();
     match enabled().await {
         Ok(true) => {}
         Ok(false) => return Ok(unavailable("ExeUnit endpoints disabled")),
@@ -426,9 +522,9 @@ async fn register_endpoint(
             offers.offer(&msg.activity_id, endpoint);
             Ok(RegisterEndpointResult::Registered {
                 registration_id: id,
-                // Not yet: the ExeUnit then opens no NAT toward the
-                // requestor; a direct dial may still work.
-                requestor_record: Vec::new(),
+                // Empty without one: the ExeUnit then opens no NAT toward
+                // the requestor; a direct dial may still work.
+                requestor_record,
             })
         }
         Err(reason) => {
@@ -534,6 +630,57 @@ async fn current_offer(
     }))
 }
 
+/// The versions of [`OFFER_PROPERTY`] in an offer's properties (flat, as
+/// the market keeps them, or nested); none if it is not there or not a
+/// list of integers.
+fn offered_versions(properties: &serde_json::Value) -> Vec<u16> {
+    let nested = format!("/{}", OFFER_PROPERTY.replace('.', "/"));
+    let value = properties
+        .get(OFFER_PROPERTY)
+        .or_else(|| properties.pointer(&nested));
+    match value {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_u64())
+            .filter(|v| *v <= u64::from(u16::MAX))
+            .map(|v| v as u16)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Requestor: the record of our endpoint for the `Create` of an activity
+/// under `agreement`, for its ExeUnit to open its NAT toward before the
+/// link dials. Asked of the net only when the provider's offer says its
+/// ExeUnits do, with a version in common; empty otherwise, or when the net
+/// has none in time (the first `Create` of an identity waits for its
+/// endpoint to be bound, at most 2 s).
+pub(crate) async fn requestor_record(agreement: &Agreement) -> Vec<u8> {
+    if !offered_versions(&agreement.offer.properties).contains(&CALLS_VERSION) {
+        return Vec::new();
+    }
+    let get = bus::service(net::local::BUS_ID).send(GetExeUnitLinkRecord {
+        requestor_id: *agreement.requestor_id(),
+    });
+    let record = match tokio::time::timeout(RECORD_CALL, get).await {
+        Ok(Ok(Ok(record))) => Ok(record),
+        Ok(Ok(Err(e))) => Err(e.to_string()),
+        // Another net backend.
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("net did not answer".to_string()),
+    };
+    match record {
+        Ok(record) => record,
+        Err(e) => {
+            log::debug!(
+                "No record for the ExeUnit of agreement {}: {e}",
+                agreement.agreement_id
+            );
+            Vec::new()
+        }
+    }
+}
+
 /// Requestor: the provider created the activity. An answer with an
 /// ExeUnit endpoint (a provider with the feature on) admits it; a bare
 /// activity ID (an older provider, or the feature off) changes nothing.
@@ -602,7 +749,9 @@ mod tests {
     use std::time::UNIX_EPOCH;
     use ya_core_model::market;
     use ya_data_channel::golem_p2p::iroh::SecretKey;
-    use ya_data_channel::golem_p2p::record::{sign_record, NodeRecord, RECORD_VERSION};
+    use ya_data_channel::golem_p2p::record::{
+        sign_record, NodeRecord, MAX_RECORD_SIZE, RECORD_VERSION,
+    };
     use ya_data_channel::golem_p2p::{Endpoint, Identities, InMemorySigner, TransportMode};
 
     use crate::common::set_persisted_state;
@@ -907,14 +1056,17 @@ mod tests {
                     transport: "auto".into(),
                     versions: vec![CALLS_VERSION],
                     exeunit_endpoint,
+                    addresses: "all".into(),
                 })
             }
         });
         let offers = Offers::default();
+        let records = RequestorRecords::default();
         let register = |activity_id: &str, versions: Vec<u16>| {
             register_endpoint(
                 &db,
                 &offers,
+                &records,
                 RegisterEndpoint {
                     activity_id: activity_id.into(),
                     record: vec![],
@@ -950,6 +1102,96 @@ mod tests {
         let refused = reason(register("a2", vec![CALLS_VERSION]).await);
         assert!(refused.contains("not New"), "{}", refused);
         assert!(offers.reserve("a2", Instant::now()));
+    }
+
+    /// The requestor's record of `Create`: kept until the registration
+    /// takes it, once; dropped when `Create` fails, the activity ends or it
+    /// is too old; at most `MAX_REQUESTOR_RECORDS` at once.
+    #[test]
+    fn requestor_records_kept_until_registration() {
+        let r = RequestorRecords::default();
+        let now = Instant::now();
+        assert!(r.keep("a", vec![1], now));
+        assert_eq!(r.take("a", now), Some(vec![1]));
+        assert_eq!(r.take("a", now), None);
+        assert!(r.keep("b", vec![2], now));
+        r.forget("b");
+        assert_eq!(r.take("b", now), None);
+        assert!(r.keep("c", vec![3], now));
+        assert_eq!(r.take("c", now + REQUESTOR_RECORD_TTL), None);
+
+        for i in 0..MAX_REQUESTOR_RECORDS {
+            assert!(r.keep(&i.to_string(), vec![4], now));
+        }
+        assert!(!r.keep("x", vec![5], now));
+        // Old ones make room.
+        assert!(r.keep("x", vec![5], now + REQUESTOR_RECORD_TTL));
+        assert_eq!(r.lock().len(), 1);
+
+        // The provider's own: `Create` failed, the activity ended.
+        for (id, end) in [
+            ("records-create-failed", forget as fn(&str)),
+            ("records-terminated", |id: &str| {
+                on_state(id, State::Terminated, None)
+            }),
+        ] {
+            assert!(REQUESTOR_RECORDS.keep(id, vec![6], now));
+            end(id);
+            assert_eq!(REQUESTOR_RECORDS.take(id, now), None, "{id}");
+        }
+    }
+
+    /// A record that does not verify, is too large or does not list the
+    /// agreement's requestor is not kept, and nothing fails.
+    #[actix_rt::test]
+    async fn requestor_record_checked() {
+        let signer = InMemorySigner::new();
+        let (r, other) = (signer.generate(), signer.generate());
+        let r_id = NodeId::from(*r.as_bytes());
+        let a = agreement(NodeId::from([1u8; 20]), r_id, AgreementState::Approved);
+        let (ep, record) = record_of(Identities::new(r), signer.clone()).await;
+        let (ep2, of_other) = record_of(Identities::new(other), signer).await;
+        let mut broken = record.clone();
+        broken[10] ^= 1;
+        let mut large = record.clone();
+        large.resize(MAX_RECORD_SIZE + 1, 0);
+
+        let records = RequestorRecords::default();
+        let now = Instant::now();
+        keep_record_in(&records, "ok", &a, record.clone());
+        assert_eq!(records.take("ok", now), Some(record));
+        for (case, bad) in [
+            ("broken", broken),
+            ("too large", large),
+            ("of another identity", of_other),
+            ("not a record", vec![1, 2, 3]),
+            ("none", vec![]),
+        ] {
+            keep_record_in(&records, case, &a, bad);
+            assert_eq!(records.take(case, now), None, "{case}");
+        }
+        ep.close().await;
+        ep2.close().await;
+    }
+
+    /// The offer property, flat as the market keeps it or nested; anything
+    /// but a list of integers is no capability.
+    #[test]
+    fn offered_versions_of_an_offer() {
+        use serde_json::json;
+        let flat = json!({ OFFER_PROPERTY: [CALLS_VERSION, 3] });
+        assert_eq!(offered_versions(&flat), [CALLS_VERSION, 3]);
+        let nested =
+            json!({"golem": {"activity": {"caps": {"exeunit-endpoint": {"versions": [2]}}}}});
+        assert_eq!(offered_versions(&nested), [2]);
+        for none in [
+            json!({}),
+            json!({ OFFER_PROPERTY: 2 }),
+            json!({ OFFER_PROPERTY: "2" }),
+            json!({ OFFER_PROPERTY: ["2", -1, 70000] }),
+        ] {
+            assert_eq!(offered_versions(&none), Vec::<u16>::new(), "{none}");
+        }
     }
 
     pub(super) fn agreement(

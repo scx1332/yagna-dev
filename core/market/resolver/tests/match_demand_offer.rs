@@ -119,3 +119,34 @@ fn match_poc_offer_demand_samples_deep() {
         Match::Yes
     );
 }
+
+/// An offer with the versions of the ExeUnits' own endpoint (a list of
+/// integers, unknown to older requestors) matches a demand that does not
+/// mention it as before; a demand may also ask for a version.
+#[test]
+fn match_offer_with_exeunit_endpoint_versions() {
+    let mut offer: serde_json::Value = serde_json::from_str(POC_OFFER_PROPERTIES_JSON).unwrap();
+    offer.as_object_mut().unwrap().insert(
+        "golem.activity.caps.exeunit-endpoint.versions".into(),
+        serde_json::json!([2]),
+    );
+    let offer = offer.to_string();
+    let matched = |demand_constraints: &str| {
+        match_demand_offer(
+            POC_DEMAND_PROPERTIES_JSON,
+            demand_constraints,
+            &offer,
+            POC_OFFER_CONSTRAINTS,
+        )
+        .unwrap()
+    };
+    assert_eq!(matched(POC_DEMAND_CONSTRAINTS), Match::Yes);
+    assert_eq!(
+        matched("(golem.activity.caps.exeunit-endpoint.versions=2)"),
+        Match::Yes
+    );
+    assert!(matches!(
+        matched("(golem.activity.caps.exeunit-endpoint.versions=3)"),
+        Match::No { .. }
+    ));
+}
