@@ -44,12 +44,6 @@ pub struct Create {
     // secp256k1 - public key
     #[serde(default)]
     pub requestor_pub_key: Option<Vec<u8>>,
-    /// The requestor's signed golem-p2p record, for the ExeUnit to open its
-    /// NAT toward before the requestor dials it. Only to a provider whose
-    /// offer says its ExeUnits do; empty otherwise, and then left out: the
-    /// message is the old one. Older providers skip the key.
-    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "serde_bytes")]
-    pub requestor_record: Vec<u8>,
 }
 
 impl RpcMessage for Create {
@@ -532,17 +526,6 @@ mod tests {
     mod old {
         use serde::{Deserialize, Serialize};
         use ya_client_model::activity::ActivityState;
-        use ya_client_model::NodeId;
-
-        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        pub struct Create {
-            pub provider_id: NodeId,
-            pub agreement_id: String,
-            pub timeout: Option<f32>,
-            #[serde(default)]
-            pub requestor_pub_key: Option<Vec<u8>>,
-        }
 
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -632,55 +615,6 @@ mod tests {
             ias_sig: vec![8; 16],
         };
         [(None, None), (Some(sgx), Some(sgx_old))]
-    }
-
-    /// `Create` as the new and the old type, with and without the public
-    /// key.
-    fn creates(record: Vec<u8>) -> [(Create, old::Create); 2] {
-        [None, Some(vec![4; 33])].map(|requestor_pub_key| {
-            let provider_id = NodeId::from([1u8; 20]);
-            let new = Create {
-                provider_id,
-                agreement_id: "g1".into(),
-                timeout: Some(30.0),
-                requestor_pub_key: requestor_pub_key.clone(),
-                requestor_record: record.clone(),
-            };
-            let old = old::Create {
-                provider_id,
-                agreement_id: "g1".into(),
-                timeout: Some(30.0),
-                requestor_pub_key,
-            };
-            (new, old)
-        })
-    }
-
-    /// Without the requestor's record `Create` is byte for byte the old one,
-    /// and a new provider reads an old requestor's.
-    #[test]
-    fn create_without_record_is_unchanged() {
-        for compress in [false, true] {
-            for (new, old) in creates(Vec::new()) {
-                assert_eq!(encode(&new, compress), encode(&old, compress));
-                let read: Create = decode(&encode(&old, compress));
-                assert_eq!(read, new, "compress {compress}");
-                assert!(read.requestor_record.is_empty());
-            }
-        }
-    }
-
-    /// An old provider skips the record; a new one reads it back.
-    #[test]
-    fn old_reads_create_with_record() {
-        for compress in [false, true] {
-            for (new, old) in creates(vec![0xab; 400]) {
-                let read: old::Create = decode(&encode(&new, compress));
-                assert_eq!(read, old, "compress {compress}");
-                let back: Create = decode(&encode(&new, compress));
-                assert_eq!(back, new, "compress {compress}");
-            }
-        }
     }
 
     /// Without an endpoint the answer is byte for byte the old one.

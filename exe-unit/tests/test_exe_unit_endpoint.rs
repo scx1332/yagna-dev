@@ -1,7 +1,6 @@
 //! The ExeUnit with its own endpoint, started by the provider's real
-//! activity service: the requestor's `Create` (with the record of its
-//! endpoint, for the ExeUnit's NAT opening) gets the endpoint's offer, and
-//! a requestor (a plain golem-p2p endpoint, no yagna) dials it from the
+//! activity service: the requestor's `Create` gets the endpoint's offer,
+//! and a requestor (a plain golem-p2p endpoint, no yagna) dials it from the
 //! offer's record alone and sends its calls there, where the ExeUnit
 //! answers them.
 
@@ -146,22 +145,16 @@ async fn test_exe_unit_endpoint(ctx: &mut DroppableTestContext) -> anyhow::Resul
         async move { Ok(signature.as_bytes().to_vec()) }
     });
 
-    // The provider's yagna: its net's answer (no relay, all addresses: one
-    // machine) and the activity service.
-    ya_net::exeunit_endpoint::bind(&ya_net::exeunit_endpoint::Settings {
-        exeunit_endpoint_addresses: ya_net::exeunit_endpoint::Addresses::All,
-        ..Default::default()
-    });
+    // The provider's yagna: its net's answer (no relay) and the activity
+    // service.
+    ya_net::exeunit_endpoint::bind(&ya_net::exeunit_endpoint::Settings::default());
     let db = DbExecutor::in_memory("exe-unit-endpoint")?;
     let mut tracker = ya_activity::TrackerRef::create();
     let (_, mut events) = tracker.subscribe().await?;
     ya_activity::service::Activity::gsb(&ActivityContext { db, tracker }).await?;
 
-    // The requestor creates the activity, with the record of its endpoint;
-    // the provider starts the ExeUnit for it.
-    let requestor = Endpoint::builder(signer.clone(), Identities::new(r_p2p))
-        .bind()
-        .await?;
+    // The requestor creates the activity; the provider starts the ExeUnit
+    // for it.
     let create = tokio::task::spawn_local(bus::service(activity::BUS_ID).send_as(
         r,
         activity::Create {
@@ -169,7 +162,6 @@ async fn test_exe_unit_endpoint(ctx: &mut DroppableTestContext) -> anyhow::Resul
             agreement_id: agreement_id.clone(),
             timeout: Some(60.0),
             requestor_pub_key: None,
-            requestor_record: requestor.local_record().to_bytes().to_vec(),
         },
     ));
     let activity_id = loop {
@@ -198,6 +190,9 @@ async fn test_exe_unit_endpoint(ctx: &mut DroppableTestContext) -> anyhow::Resul
     assert_eq!(record.identities(), [e]);
 
     // The requestor dials from the record and calls the ExeUnit.
+    let requestor = Endpoint::builder(signer.clone(), Identities::new(r_p2p))
+        .bind()
+        .await?;
     requestor.record_store().insert(&record);
     let exeunit = |method: &str| format!("/net/{p}/exeunit/{activity_id}/{method}");
     let running = call(

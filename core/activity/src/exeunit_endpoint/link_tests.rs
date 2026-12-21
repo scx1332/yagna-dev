@@ -14,11 +14,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures::StreamExt;
 
@@ -38,23 +37,16 @@ use ya_core_model::net::local::AdmitExeUnitEndpoint;
 use ya_core_model::{identity, market, net};
 use ya_data_channel::client::CALLS_RECORD_TTL;
 use ya_data_channel::exeunit::{
-    dispatch_local, CallScope, CallServer, CallStats, Limits, CALLS_VERSION, OFFER_PROPERTY,
+    dispatch_local, CallScope, CallServer, CallStats, Limits, CALLS_VERSION,
 };
-use ya_data_channel::golem_p2p::{
-    Endpoint, Identities, InMemorySigner, TransportMode, VerifiedRecord,
-};
-use ya_net::exeunit_endpoint::{
-    self as links, link_counters, Addresses, LinkCounters, Settings, Switch,
-};
+use ya_data_channel::golem_p2p::{Endpoint, Identities, InMemorySigner, TransportMode};
+use ya_net::exeunit_endpoint::{self as links, link_counters, LinkCounters, Settings, Switch};
 use ya_net::hybrid::testing::loopback::{self, Loopback};
 use ya_net::RemoteEndpoint;
 use ya_persistence::executor::DbExecutor;
 use ya_service_bus::{typed as bus, RpcEndpoint};
 
-use super::{
-    keep_requestor_record, on_created, on_state, requestor_record, revoke, take_offer, to_p2p,
-    BUS_TESTS,
-};
+use super::{on_created, on_state, revoke, take_offer, to_p2p, BUS_TESTS};
 use crate::dao::ActivityDao;
 
 /// Events of a streamed batch.
@@ -62,24 +54,8 @@ const EVENTS: usize = 100;
 /// Bytes of output in each.
 const EVENT_SIZE: usize = 4096;
 
-/// The identity service's signature takes this long when it is slow.
-const SLOW_SIGN: Duration = Duration::from_secs(3);
-
 fn from_p2p(id: ya_data_channel::NodeId) -> NodeId {
     NodeId::from(*id.as_bytes())
-}
-
-fn loopback() -> SocketAddr {
-    SocketAddr::from(([127, 0, 0, 1], 0))
-}
-
-/// The net's settings here: on, and all addresses in the records, as the
-/// ExeUnits' endpoints are on 127.0.0.1.
-fn settings() -> Settings {
-    Settings {
-        exeunit_endpoint_addresses: Addresses::All,
-        ..Default::default()
-    }
 }
 
 /// An ExeUnit's endpoint.
@@ -110,8 +86,6 @@ struct World {
     loopback: Loopback,
     /// The identity service refuses to sign as `R` (a locked identity).
     locked: Rc<Cell<bool>>,
-    /// The identity service takes [`SLOW_SIGN`] to sign.
-    slow: Rc<Cell<bool>>,
     /// Calls the activities' handlers got, by `<activity>/<call>`.
     served: Rc<RefCell<HashMap<String, usize>>>,
 }
@@ -132,22 +106,17 @@ impl World {
             let agreement = approved.clone();
             async move { Ok(agreement) }
         });
-        let (locked, slow) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
-        let (locked_r, slow_r) = (locked.clone(), slow.clone());
+        let locked = Rc::new(Cell::new(false));
+        let locked_r = locked.clone();
         let _ = bus::bind(identity::BUS_ID, move |msg: identity::Sign| {
-            let signature = (!locked_r.get() || msg.node_id != r).then(|| {
-                let mut digest = [0u8; 32];
-                digest.copy_from_slice(&msg.payload);
-                let signature = signer.sign_blocking(to_p2p(msg.node_id), &digest).unwrap();
-                signature.as_bytes().to_vec()
-            });
-            let slow = slow_r.get();
-            async move {
-                if slow {
-                    tokio::time::sleep(SLOW_SIGN).await;
-                }
-                signature.ok_or_else(|| identity::Error::InternalErr("identity locked".into()))
+            if locked_r.get() && msg.node_id == r {
+                let locked = identity::Error::InternalErr("identity locked".into());
+                return futures::future::err(locked);
             }
+            let mut digest = [0u8; 32];
+            digest.copy_from_slice(&msg.payload);
+            let signature = signer.sign_blocking(to_p2p(msg.node_id), &digest).unwrap();
+            futures::future::ok(signature.as_bytes().to_vec())
         });
         let db = DbExecutor::in_memory(&format!("exeunit-link-{}", uuid::Uuid::new_v4())).unwrap();
         db.apply_migration(crate::db::migrations::MIGRATIONS)
@@ -155,7 +124,7 @@ impl World {
         super::bind_gsb(&db);
         let loopback = Loopback::default();
         loopback::bind(vec![r], loopback.clone());
-        links::bind(&settings());
+        links::bind(&Settings::default());
         World {
             db,
             p,
@@ -163,7 +132,6 @@ impl World {
             agreement,
             loopback,
             locked,
-            slow,
             served: Default::default(),
         }
     }
@@ -252,19 +220,6 @@ impl World {
         activity_id: &str,
         limits: Limits,
     ) -> (ExeUnit, CreateResponseCompat) {
-        let (exeunit, created, _) = self.exeunit_on(activity_id, limits, Some(loopback())).await;
-        (exeunit, created)
-    }
-
-    /// As [`World::exeunit_with`], with the endpoint bound to `bind_addr`
-    /// (all interfaces if `None`); also the requestor's record its
-    /// registration got.
-    async fn exeunit_on(
-        &self,
-        activity_id: &str,
-        limits: Limits,
-        bind_addr: Option<SocketAddr>,
-    ) -> (ExeUnit, CreateResponseCompat, Vec<u8>) {
         self.db
             .as_dao::<ActivityDao>()
             .create_if_not_exists(activity_id, "agreement")
@@ -273,13 +228,13 @@ impl World {
         self.serve_calls(activity_id);
         let signer = InMemorySigner::new();
         let e = signer.generate();
-        let mut builder = Endpoint::builder(signer, Identities::new(e))
+        let ep = Endpoint::builder(signer, Identities::new(e))
             .transport_mode(TransportMode::DirectOnly)
-            .record_ttl(CALLS_RECORD_TTL);
-        if let Some(addr) = bind_addr {
-            builder = builder.bind_addr(addr);
-        }
-        let ep = builder.bind().await.unwrap();
+            .bind_addr(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .record_ttl(CALLS_RECORD_TTL)
+            .bind()
+            .await
+            .unwrap();
         let scope = CallScope {
             requestor: to_p2p(self.r),
             provider: to_p2p(self.p),
@@ -299,8 +254,7 @@ impl World {
             .unwrap()
             .unwrap();
         let RegisterEndpointResult::Registered {
-            registration_id,
-            requestor_record,
+            registration_id, ..
         } = registered
         else {
             panic!("not registered");
@@ -312,7 +266,7 @@ impl World {
             endpoint: take_offer(activity_id).map(Box::new),
         });
         assert!(created.endpoint().is_some());
-        (ExeUnit { ep, stats }, created, requestor_record)
+        (ExeUnit { ep, stats }, created)
     }
 
     fn exeunit_service(&self, activity_id: &str) -> bus::Endpoint {
@@ -428,10 +382,10 @@ async fn calls_of_linked_activities() {
     let (g, created) = w.exeunit("g").await;
     links::bind(&Settings {
         exeunit_endpoint: Switch::Off,
-        ..settings()
+        ..Default::default()
     });
     on_created(&w.agreement, &created).await;
-    links::bind(&settings());
+    links::bind(&Settings::default());
     assert_eq!(w.exec("g", "b1").await, Ok("b1".into()));
     w.running("g").await;
     assert_eq!(
@@ -694,102 +648,4 @@ async fn calls_of_linked_activities() {
     assert_eq!(link_counters().links, 0);
     let c = since(&start);
     log::info!("Link counters of the test: {:?}", c);
-}
-
-/// The requestor's record in `Create`, to a provider whose offer has the
-/// capability: asked of the net (which binds the endpoint), kept by the
-/// provider until the ExeUnit registers, given to it in the answer; the
-/// ExeUnit's NAT opening toward it arrives at the requestor's endpoint, and
-/// the link comes up. Without the capability, with no common version or
-/// with the feature off nothing is asked or started; an endpoint not bound
-/// in time gives no record; a bad record is not given.
-#[actix_rt::test]
-async fn requestor_record_in_create() {
-    let _bus = BUS_TESTS.lock().await;
-    let w = World::new().await;
-    let start = link_counters();
-    assert_eq!((start.links, start.endpoints), (0, 0), "{:?}", start);
-    let capable = |versions: Vec<u16>| {
-        let mut agreement = w.agreement.clone();
-        agreement.offer.properties = serde_json::json!({ OFFER_PROPERTY: versions });
-        agreement
-    };
-    let none = Vec::<u8>::new();
-
-    // No capability (and so `Create` is the old one), no version in
-    // common, the feature off on the requestor.
-    assert_eq!(requestor_record(&w.agreement).await, none);
-    assert_eq!(requestor_record(&capable(vec![1, 3])).await, none);
-    links::bind(&Settings {
-        exeunit_endpoint: Switch::Off,
-        ..settings()
-    });
-    assert_eq!(requestor_record(&capable(vec![CALLS_VERSION])).await, none);
-    links::bind(&settings());
-    assert_eq!(since(&start), LinkCounters::default());
-
-    // The endpoint is not bound in time (the identity service is slow to
-    // sign its first record): `Create` goes without the record, after the
-    // net's wait. Bound later, it gives the record to the next one.
-    w.slow.set(true);
-    let asked = Instant::now();
-    assert_eq!(requestor_record(&capable(vec![CALLS_VERSION])).await, none);
-    let waited = asked.elapsed();
-    w.slow.set(false);
-    assert!(
-        waited >= Duration::from_millis(1900) && waited < SLOW_SIGN,
-        "{:?}",
-        waited
-    );
-    assert_eq!(link_counters().endpoints, 1);
-    let mut record = none.clone();
-    for _ in 0..10 {
-        record = requestor_record(&capable(vec![1, CALLS_VERSION])).await;
-        if !record.is_empty() {
-            break;
-        }
-    }
-    let verified = VerifiedRecord::verify(&record).unwrap();
-    assert_eq!(verified.identities(), [to_p2p(w.r)]);
-    let addresses = verified.record().direct_addrs.len();
-    assert!(addresses > 0);
-    // Bound: at once now.
-    let asked = Instant::now();
-    assert_eq!(
-        requestor_record(&capable(vec![CALLS_VERSION])).await,
-        record
-    );
-    assert!(asked.elapsed() < Duration::from_millis(500));
-    assert_eq!((link_counters().endpoints, link_counters().links), (1, 0));
-
-    // The provider's `Create` keeps it before the ExeUnit starts; the
-    // ExeUnit's registration gets it. A bad one is not kept.
-    keep_requestor_record("n", &w.agreement, record.clone());
-    keep_requestor_record("m", &w.agreement, vec![1, 2, 3]);
-    let (n, created, given) = w.exeunit_on("n", Limits::default(), None).await;
-    assert_eq!(given, record);
-    let (_m, _, given) = w.exeunit_on("m", Limits::default(), Some(loopback())).await;
-    assert_eq!(given, none);
-
-    // The ExeUnit opens its NAT toward the record, as it does behind a NAT
-    // (here, on one machine, it is behind none and its endpoint would not):
-    // every address of the record is tried, and the attempt reaches the
-    // requestor's endpoint, which refuses it in the handshake.
-    let refused = link_counters().refused_attempts;
-    let opened = ya_data_channel::nat::open_nat(&n.ep, &verified).await;
-    assert_eq!(opened, addresses);
-    wait_for("the NAT opening at the requestor's endpoint", || {
-        link_counters().refused_attempts > refused
-    })
-    .await;
-
-    // The link comes up and is used.
-    on_created(&w.agreement, &created).await;
-    wait_for("the link of n", || link_counters().connected == 1).await;
-    assert_eq!(w.exec("n", "b1").await, Ok("b1".into()));
-    assert_eq!((n.dispatched(), w.old("n", "Exec")), (1, 0));
-    revoke("n").await;
-    assert_eq!(link_counters().links, 0);
-    let c = since(&start);
-    assert_eq!((c.link_calls, c.old_path_calls, c.failed_calls), (1, 0, 0));
 }

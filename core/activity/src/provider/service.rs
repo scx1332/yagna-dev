@@ -200,10 +200,6 @@ async fn create_activity_gsb(
 
     log::debug!("activity inserted: {}", activity_id);
 
-    // Before the event: the agent starts the ExeUnit on it, and the ExeUnit
-    // registers its endpoint (which takes the record) right after.
-    exeunit_endpoint::keep_requestor_record(&activity_id, &agreement, msg.requestor_record);
-
     db.as_dao::<EventDao>()
         .create(
             &activity_id,
@@ -213,10 +209,7 @@ async fn create_activity_gsb(
             &agreement.app_session_id,
         )
         .await
-        .map_err(|e| {
-            exeunit_endpoint::forget(&activity_id);
-            Error::from(e)
-        })?;
+        .map_err(Error::from)?;
 
     if let Err(e) = tracker.start_activity(&activity_id, &agreement).await {
         log::error!("fail to notify on activity start. {:?}", e);

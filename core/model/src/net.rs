@@ -347,28 +347,6 @@ pub mod local {
         /// above apply to it.
         #[serde(default)]
         pub exeunit_endpoint: bool,
-        /// Which addresses of this machine the endpoints list in their
-        /// records: `public` or `all`. Empty (an older yagna) is `public`.
-        #[serde(default)]
-        pub addresses: String,
-    }
-
-    /// Requestor: the signed record of the endpoint the links of
-    /// `requestor_id` dial from, for a `Create` to a provider whose
-    /// ExeUnits open their NAT toward it. The net binds the endpoint if it
-    /// is not bound, and waits for it a short while. Empty when it is not
-    /// bound by then, its record lists no direct address, or the net does
-    /// not use ExeUnit endpoints.
-    #[derive(Clone, Debug, Serialize, Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    pub struct GetExeUnitLinkRecord {
-        pub requestor_id: NodeId,
-    }
-
-    impl RpcMessage for GetExeUnitLinkRecord {
-        const ID: &'static str = "GetExeUnitLinkRecord";
-        type Item = Vec<u8>;
-        type Error = GenericNetError;
     }
 
     /// Requestor: the ExeUnit endpoint of a `Create` answer, for the calls

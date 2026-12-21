@@ -14,10 +14,7 @@
 //! are golem-p2p relays, not the ya-relay server of this net
 //! (`YA_NET_RELAY_HOST`). Without a relay they use direct paths only: a
 //! requestor reaches an ExeUnit when it can reach one of its addresses, and
-//! otherwise sends its calls through this net, as before. With public
-//! addresses only (`YA_EXEUNIT_ENDPOINT_ADDRESSES`, the default) and no
-//! relay, an ExeUnit behind a NAT has no address to list and offers no
-//! endpoint.
+//! otherwise sends its calls through this net, as before.
 //!
 //! The settings are read once, when the net starts, and are the same for
 //! both roles; an invalid one turns ExeUnit endpoints off (with a warning)
@@ -66,15 +63,6 @@ pub struct Settings {
     /// a relay.
     #[structopt(long, env = "YA_EXEUNIT_ENDPOINT_TRANSPORT", default_value = "auto")]
     pub exeunit_endpoint_transport: Transport,
-    /// Which addresses of this machine the endpoints list in their records,
-    /// which the other side gets: `public` (only those reachable from the
-    /// internet: no interface with a private, link-local or loopback
-    /// address, no VPN interface; addresses the relays saw stay) or `all`
-    /// (nodes on one LAN, tests on one machine). Hole punching still shows
-    /// a connected peer every address of this machine; only `relay-only`
-    /// shows none.
-    #[structopt(long, env = "YA_EXEUNIT_ENDPOINT_ADDRESSES", default_value = "public")]
-    pub exeunit_endpoint_addresses: Addresses,
 }
 
 /// An `off`/`on` switch.
@@ -95,15 +83,6 @@ pub enum Transport {
     RelayOnly,
 }
 
-/// `YA_EXEUNIT_ENDPOINT_ADDRESSES`, as `DataChannelConfig` names it.
-#[derive(EnumString, IntoStaticStr, Copy, Clone, Debug, Default, Eq, PartialEq)]
-#[strum(serialize_all = "kebab-case")]
-pub enum Addresses {
-    #[default]
-    Public,
-    All,
-}
-
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -111,7 +90,6 @@ impl Default for Settings {
             exeunit_endpoint_relays: Vec::new(),
             exeunit_endpoint_relay_ca: None,
             exeunit_endpoint_transport: Transport::Auto,
-            exeunit_endpoint_addresses: Addresses::Public,
         }
     }
 }
@@ -130,7 +108,6 @@ fn off() -> DataChannelConfig {
         transport: "auto".into(),
         versions: Vec::new(),
         exeunit_endpoint: false,
-        addresses: "public".into(),
     }
 }
 
@@ -160,7 +137,6 @@ pub fn config_answer(settings: &Settings) -> Result<DataChannelConfig, String> {
         transport: <&str>::from(settings.exeunit_endpoint_transport).into(),
         versions: vec![CALLS_VERSION],
         exeunit_endpoint: true,
-        addresses: <&str>::from(settings.exeunit_endpoint_addresses).into(),
     })
 }
 
@@ -189,9 +165,6 @@ pub struct LinkCounters {
     /// Endpoints of the links now, one per requestor identity: bound, being
     /// bound, or failed (bound again for the next offer).
     pub endpoints: usize,
-    /// Connection attempts those endpoints refused in the handshake, the
-    /// NAT openings of ExeUnits among them.
-    pub refused_attempts: u64,
 }
 
 /// The counters of the requestor's links since the start of the process.
@@ -220,17 +193,13 @@ pub fn bind(settings: &Settings) {
     let config = config_answer(settings);
     match &config {
         Ok(answer) if answer.relay_urls.is_empty() => {
-            log::info!(
-                "ExeUnit endpoints on, without a relay: direct paths only ({} addresses)",
-                answer.addresses
-            );
+            log::info!("ExeUnit endpoints on, without a relay: direct paths only");
         }
         Ok(answer) => {
             log::info!(
-                "ExeUnit endpoints on, relays {:?} ({}, {} addresses)",
+                "ExeUnit endpoints on, relays {:?} ({})",
                 answer.relay_urls,
-                answer.transport,
-                answer.addresses
+                answer.transport
             );
         }
         Err(reason) => {
@@ -291,7 +260,6 @@ mod tests {
             assert!(settings.exeunit_endpoint_relays.is_empty());
             assert_eq!(settings.exeunit_endpoint_relay_ca, None);
             assert_eq!(settings.exeunit_endpoint_transport, Transport::Auto);
-            assert_eq!(settings.exeunit_endpoint_addresses, Addresses::Public);
         }
         let answer = config_answer(&Settings::default()).unwrap();
         assert!(answer.exeunit_endpoint);
@@ -299,7 +267,6 @@ mod tests {
         assert_eq!(answer.relay_ca_pem, None);
         assert_eq!(answer.transport, "auto");
         assert_eq!(answer.versions, vec![CALLS_VERSION]);
-        assert_eq!(answer.addresses, "public");
     }
 
     #[test]
@@ -312,8 +279,6 @@ mod tests {
             "https://relay.example:8443/,quic=7843",
             "--exeunit-endpoint-transport",
             "relay-only",
-            "--exeunit-endpoint-addresses",
-            "all",
         ])
         .unwrap();
         assert_eq!(settings.exeunit_endpoint, Switch::Off);
@@ -322,9 +287,7 @@ mod tests {
             relays(&["https://relay.example:8443/", "quic=7843"])
         );
         assert_eq!(settings.exeunit_endpoint_transport, Transport::RelayOnly);
-        assert_eq!(settings.exeunit_endpoint_addresses, Addresses::All);
         assert!(Settings::from_iter_safe(["", "--exeunit-endpoint", "maybe"]).is_err());
-        assert!(Settings::from_iter_safe(["", "--exeunit-endpoint-addresses", "lan"]).is_err());
     }
 
     #[test]
@@ -338,11 +301,6 @@ mod tests {
         assert!(answer.exeunit_endpoint);
         assert_eq!(answer.relay_urls, with_relay.exeunit_endpoint_relays);
         assert_eq!(answer.transport, "relay-only");
-        let all = Settings {
-            exeunit_endpoint_addresses: Addresses::All,
-            ..Default::default()
-        };
-        assert_eq!(config_answer(&all).unwrap().addresses, "all");
 
         // Off: switched off, a broken relay item, relay-only without a
         // relay, a CA that cannot be read.

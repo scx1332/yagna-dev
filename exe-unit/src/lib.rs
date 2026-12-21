@@ -263,9 +263,7 @@ pub async fn run(mut cli: Cli) -> anyhow::Result<()> {
         }
         Command::OfferTemplate => {
             let args = cli.runtime_arg.clone();
-            let endpoint = endpoint::offer_versions().await;
-            let offer_template =
-                ExeUnit::<RuntimeProcess>::offer_template(cli.binary, args, endpoint)?;
+            let offer_template = ExeUnit::<RuntimeProcess>::offer_template(cli.binary, args)?;
             println!("{}", serde_json::to_string(&offer_template)?);
             return Ok(());
         }

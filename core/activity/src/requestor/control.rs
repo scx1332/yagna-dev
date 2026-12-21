@@ -90,7 +90,6 @@ async fn create_activity(
         agreement_id: agreement_id.to_string(),
         timeout: query.timeout,
         requestor_pub_key: body.pub_key()?,
-        requestor_record: exeunit_endpoint::requestor_record(&agreement).await,
     };
 
     let create_resp = net::from(id.identity)

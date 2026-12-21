@@ -803,31 +803,6 @@ mod tests {
         assert_eq!(payload_manifest_prop, expected_manifest_suport);
     }
 
-    /// The versions of the ExeUnit's own endpoint go into the offer as the
-    /// ExeUnit's offer template has them, and nothing when it has none.
-    #[test]
-    fn exeunit_endpoint_versions_in_the_offer() {
-        const PROPERTY: &str = "golem.activity.caps.exeunit-endpoint.versions";
-        for versions in [Some(serde_json::json!([2])), None] {
-            let mut fake = fake_data();
-            if let Some(versions) = &versions {
-                let properties = fake.offer_template.properties.as_object_mut().unwrap();
-                properties.insert(PROPERTY.to_string(), versions.clone());
-            }
-            let offer = ProviderAgent::build_offer(
-                fake.node_info,
-                fake.inf_node_info,
-                &fake.accounts,
-                fake.preset,
-                fake.offer_template,
-                fake.exeunit_desc,
-            )
-            .expect("Failed to build offer");
-            let offer = offer.offer_definition.into_json();
-            assert_eq!(offer.get(PROPERTY), versions.as_ref());
-        }
-    }
-
     // Test utilities
 
     struct FakeData {
