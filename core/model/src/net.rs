@@ -348,6 +348,46 @@ pub mod local {
         #[serde(default)]
         pub exeunit_endpoint: bool,
     }
+
+    /// Requestor: the ExeUnit endpoint of a `Create` answer, for the calls
+    /// of the activity. The activity service sends the agreement's parties
+    /// as its market has them; the net checks the voucher and the record
+    /// against them and dials the endpoint. Refused when the net does not
+    /// use ExeUnit endpoints: calls then take the provider's yagna.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct AdmitExeUnitEndpoint {
+        pub activity_id: String,
+        pub agreement_id: String,
+        pub requestor_id: NodeId,
+        pub provider_id: NodeId,
+        /// The offer of the `Create` answer.
+        #[serde(with = "serde_bytes")]
+        pub voucher: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        pub record: Vec<u8>,
+        pub versions: Vec<u16>,
+    }
+
+    impl RpcMessage for AdmitExeUnitEndpoint {
+        const ID: &'static str = "AdmitExeUnitEndpoint";
+        type Item = ();
+        type Error = GenericNetError;
+    }
+
+    /// Requestor: the activity is over (destroyed); the net drops its link
+    /// to the ExeUnit.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct RevokeExeUnitEndpoint {
+        pub activity_id: String,
+    }
+
+    impl RpcMessage for RevokeExeUnitEndpoint {
+        const ID: &'static str = "RevokeExeUnitEndpoint";
+        type Item = ();
+        type Error = GenericNetError;
+    }
 }
 
 /// For documentation check local::GsbPing
