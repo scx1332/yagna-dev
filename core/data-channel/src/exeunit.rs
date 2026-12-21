@@ -2,10 +2,12 @@
 //!
 //! The requestor's yagna sends the calls of [`CALLS`] for an activity
 //! straight to the endpoint of its ExeUnit: the same GSB `CallRequest`
-//! frames it would send to the provider's yagna ([`crate::gsb`]), one stream
-//! per call. [`CallServer`] checks each stream and hands the call to the
-//! ExeUnit's actix thread, where [`dispatch_local`] runs it on the local bus
-//! only. Everything else stays on the provider's yagna.
+//! frames it would send to the provider's yagna ([`crate::gsb`]), one QUIC
+//! stream per call, on a connection of the [`ALPN`]. Only the requestor
+//! endpoint the provider's yagna admitted gets a connection
+//! ([`crate::endpoint`]). [`CallServer`] checks each stream and hands the
+//! call to the ExeUnit's actix thread, where [`dispatch_local`] runs it on
+//! the local bus only. Everything else stays on the provider's yagna.
 //!
 //! A stream reset with [`codes::NOT_ADMITTED`] or [`codes::BUSY`] was not
 //! dispatched, whenever it comes: the requestor then sends the same request
@@ -22,24 +24,22 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
-use golem_p2p::iroh::endpoint::VarInt;
-use golem_p2p::{Endpoint, IncomingStream, NodeId};
+use iroh::endpoint::{RecvStream, SendStream, VarInt};
+use ya_client_model::NodeId;
 use ya_sb_proto::codec::GsbMessage;
 use ya_sb_proto::CallRequest;
 use ya_service_bus::{Error, ResponseChunk};
 
+use crate::codes;
 use crate::gsb::{self, Reply};
-use crate::proto::codes;
 
-/// Protocol version of calls on an ExeUnit's endpoint, in the versions of
-/// `RegisterEndpoint` and the offer (files are 1).
-pub const CALLS_VERSION: u16 = 2;
+/// Protocol version of the link, in the versions of `RegisterEndpoint`,
+/// the `Create` answer, `ConnectEndpoint` and its offer. 2 ran on golem-p2p
+/// records; 3 on plain iroh with tickets.
+pub const CALLS_VERSION: u16 = 3;
 
-/// The offer property by which a provider says its ExeUnits run an
-/// endpoint of their own and open their NAT toward the requestor's record
-/// in `Create`: the versions of the calls protocol they serve, a list of
-/// integers. A requestor sends its record only for a version in common.
-pub const OFFER_PROPERTY: &str = "golem.activity.caps.exeunit-endpoint.versions";
+/// ALPN of the link's connections.
+pub const ALPN: &[u8] = b"yagna/exeunit-link/3";
 
 /// The calls the requestor sends to the ExeUnit's endpoint. Anything else
 /// for `/public/exeunit/<A>` (`proxy-http`, SGX calls) keeps the provider's
@@ -129,18 +129,17 @@ pub struct CallScope {
 }
 
 impl CallScope {
-    /// The local address of `request`, if it is an allowed call from
-    /// `caller` (authenticated by golem-p2p) in this scope.
-    pub fn check(&self, caller: NodeId, request: &CallRequest) -> Result<String, String> {
-        if caller != self.requestor {
-            return Err(format!("{caller} is not the requestor"));
-        }
+    /// The local address of `request`, if it is an allowed call of the
+    /// requestor in this scope. The stream came on a connection of the
+    /// admitted requestor endpoint, which the provider's yagna took from the
+    /// agreement's requestor: the request must name that requestor.
+    pub fn check(&self, request: &CallRequest) -> Result<String, String> {
         match request.caller.parse::<NodeId>() {
-            Ok(claimed) if claimed == caller => {}
+            Ok(claimed) if claimed == self.requestor => {}
             _ => {
                 return Err(format!(
-                    "caller {} does not match the sender {caller}",
-                    request.caller
+                    "caller {} is not the requestor {}",
+                    request.caller, self.requestor
                 ))
             }
         }
@@ -163,7 +162,7 @@ pub struct BodyPermit(#[allow(dead_code)] OwnedSemaphorePermit);
 pub struct Dispatch {
     /// `/public/exeunit/<A>/<M>`.
     pub address: String,
-    /// The authenticated requestor, as yagna writes node IDs.
+    /// The requestor, as yagna writes node IDs.
     pub caller: String,
     pub body: Vec<u8>,
     pub replies: mpsc::Sender<Reply>,
@@ -211,10 +210,10 @@ pub enum Outcome {
     Broken,
 }
 
-/// The stream gate of an ExeUnit's endpoint; it is the endpoint's security
-/// boundary. A stream is served only if it comes from the requestor, holds
-/// one allowed call of this provider and activity, and claims the
-/// authenticated sender as its caller.
+/// The stream gate of an ExeUnit's endpoint; with the connection gate of
+/// [`crate::endpoint`] it is the endpoint's security boundary. A stream is
+/// served only if it holds one allowed call of this provider and activity
+/// and names the requestor as its caller.
 pub struct CallServer {
     scope: CallScope,
     limits: Limits,
@@ -248,23 +247,12 @@ impl CallServer {
         self.stats.clone()
     }
 
-    /// Serves the streams of `ep` until it closes, each in a task.
-    pub async fn serve(self: Arc<Self>, ep: Endpoint) {
-        while let Some(incoming) = ep.accept().await {
-            tokio::spawn(self.clone().serve_incoming(incoming));
-        }
-    }
-
-    async fn serve_incoming(self: Arc<Self>, incoming: IncomingStream) {
-        let from = incoming.from();
-        let (mut send, mut recv) = incoming.into_streams();
+    /// Serves one stream of an admitted connection, then closes it.
+    pub async fn serve_stream(self: Arc<Self>, mut send: SendStream, mut recv: RecvStream) {
         // The requestor stopped reading (it resets a call its own caller
         // abandoned), or the connection is gone.
         let gone = send.stopped().map(|_| ());
-        match self
-            .serve_call_until(from, &mut recv, &mut send, gone)
-            .await
-        {
+        match self.serve_call_until(&mut recv, &mut send, gone).await {
             Outcome::Refused(code) => {
                 let _ = send.reset(code);
                 let _ = recv.stop(code);
@@ -279,26 +267,26 @@ impl CallServer {
         }
     }
 
-    fn refuse(&self, code: VarInt, from: NodeId, why: &str) -> Outcome {
-        log::debug!("ExeUnit endpoint: stream of {from} refused: {why}");
+    fn refuse(&self, code: VarInt, why: &str) -> Outcome {
+        log::debug!("ExeUnit endpoint: stream refused: {why}");
         CallStats::add(&self.stats.refused);
         Outcome::Refused(code)
     }
 
-    fn fail(&self, code: VarInt, from: NodeId, why: &str) -> Outcome {
-        log::debug!("ExeUnit endpoint: stream of {from} failed: {why}");
+    fn fail(&self, code: VarInt, why: &str) -> Outcome {
+        log::debug!("ExeUnit endpoint: stream failed: {why}");
         CallStats::add(&self.stats.failed);
         Outcome::Refused(code)
     }
 
     /// Reads one call from `recv`, dispatches it and writes its replies to
-    /// `send`. `from` is the stream's authenticated sender.
-    pub async fn serve_call<R, W>(&self, from: NodeId, recv: &mut R, send: &mut W) -> Outcome
+    /// `send`.
+    pub async fn serve_call<R, W>(&self, recv: &mut R, send: &mut W) -> Outcome
     where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        self.serve_call_until(from, recv, send, std::future::pending())
+        self.serve_call_until(recv, send, std::future::pending())
             .await
     }
 
@@ -306,42 +294,33 @@ impl CallServer {
     /// caller no longer reads the replies. Without it a call whose handler
     /// is silent (the output stream of a finished batch) would keep its
     /// request slot until the handler ends, which may be never.
-    pub async fn serve_call_until<R, W, G>(
-        &self,
-        from: NodeId,
-        recv: &mut R,
-        send: &mut W,
-        gone: G,
-    ) -> Outcome
+    pub async fn serve_call_until<R, W, G>(&self, recv: &mut R, send: &mut W, gone: G) -> Outcome
     where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
         G: Future<Output = ()>,
     {
-        if from != self.scope.requestor {
-            return self.refuse(codes::NOT_ADMITTED, from, "not the requestor");
-        }
         let Ok(_slot) = self.requests.clone().try_acquire_owned() else {
-            return self.refuse(codes::BUSY, from, "too many requests");
+            return self.refuse(codes::BUSY, "too many requests");
         };
         let read_timeout = self.limits.read_timeout;
 
         let mut prefix = [0u8; 4];
         match timeout(read_timeout, recv.read_exact(&mut prefix)).await {
-            Err(_) => return self.fail(codes::TIMED_OUT, from, "no request in time"),
-            Ok(Err(e)) => return self.fail(codes::PROTOCOL, from, &e.to_string()),
+            Err(_) => return self.fail(codes::TIMED_OUT, "no request in time"),
+            Ok(Err(e)) => return self.fail(codes::PROTOCOL, &e.to_string()),
             Ok(Ok(_)) => {}
         }
         let len = u32::from_be_bytes(prefix) as usize;
         if len == 0 || len > MAX_GSB_FRAME {
             // Not a GSB frame: no other kind of stream is served here.
-            return self.refuse(codes::NOT_ADMITTED, from, "not a call");
+            return self.refuse(codes::NOT_ADMITTED, "not a call");
         }
         if len > self.limits.max_frame {
-            return self.refuse(codes::BUSY, from, &format!("request of {len} B"));
+            return self.refuse(codes::BUSY, &format!("request of {len} B"));
         }
         let Ok(permit) = self.budget.clone().try_acquire_many_owned(len as u32) else {
-            return self.refuse(codes::BUSY, from, "request budget used up");
+            return self.refuse(codes::BUSY, "request budget used up");
         };
 
         let mut frame = vec![0u8; 4 + len];
@@ -349,32 +328,32 @@ impl CallServer {
         let mut at = 4;
         while at < frame.len() {
             match timeout(read_timeout, recv.read(&mut frame[at..])).await {
-                Err(_) => return self.fail(codes::TIMED_OUT, from, "request stalled"),
-                Ok(Ok(0)) => return self.fail(codes::PROTOCOL, from, "request truncated"),
+                Err(_) => return self.fail(codes::TIMED_OUT, "request stalled"),
+                Ok(Ok(0)) => return self.fail(codes::PROTOCOL, "request truncated"),
                 Ok(Ok(n)) => at += n,
-                Ok(Err(e)) => return self.fail(codes::PROTOCOL, from, &e.to_string()),
+                Ok(Err(e)) => return self.fail(codes::PROTOCOL, &e.to_string()),
             }
         }
         let request = match gsb::decode_message(&frame) {
             Ok(Some(GsbMessage::CallRequest(request))) => request,
-            _ => return self.refuse(codes::NOT_ADMITTED, from, "not a call request"),
+            _ => return self.refuse(codes::NOT_ADMITTED, "not a call request"),
         };
         drop(frame);
-        let address = match self.scope.check(from, &request) {
+        let address = match self.scope.check(&request) {
             Ok(address) => address,
-            Err(e) => return self.refuse(codes::NOT_ADMITTED, from, &e),
+            Err(e) => return self.refuse(codes::NOT_ADMITTED, &e),
         };
 
         let (replies, mut rx) = mpsc::channel(REPLY_QUEUE);
         let call = Dispatch {
             address,
-            caller: from.to_string(),
+            caller: self.scope.requestor.to_string(),
             body: request.data,
             replies,
             permit: BodyPermit(permit),
         };
         if self.dispatch.send(call).await.is_err() {
-            return self.refuse(codes::BUSY, from, "ExeUnit stopping");
+            return self.refuse(codes::BUSY, "ExeUnit stopping");
         }
         CallStats::add(&self.stats.dispatched);
 
@@ -385,7 +364,7 @@ impl CallServer {
                 item = rx.recv() => item,
                 _ = &mut gone => {
                     // Dropping `rx` ends the local call.
-                    log::debug!("ExeUnit endpoint: {from} abandoned its call");
+                    log::debug!("ExeUnit endpoint: the requestor abandoned its call");
                     return Outcome::Broken;
                 }
             };
@@ -404,7 +383,7 @@ impl CallServer {
             };
             if let Err(e) = written {
                 // The caller went away; dropping `rx` ends the local call.
-                log::debug!("ExeUnit endpoint: reply to {from} not sent: {e}");
+                log::debug!("ExeUnit endpoint: reply not sent: {e}");
                 return Outcome::Broken;
             }
             if last {
@@ -474,7 +453,7 @@ mod tests {
     use tokio::io::{duplex, DuplexStream};
 
     fn node(b: u8) -> NodeId {
-        NodeId::from_bytes([b; 20])
+        NodeId::from([b; 20])
     }
 
     const R: u8 = 1;
@@ -488,7 +467,7 @@ mod tests {
         }
     }
 
-    fn request(caller: NodeId, address: &str, data: Vec<u8>, no_reply: bool) -> Vec<u8> {
+    fn request(caller: impl ToString, address: &str, data: Vec<u8>, no_reply: bool) -> Vec<u8> {
         gsb::encode_request(caller, address.into(), "9".into(), data, no_reply).unwrap()
     }
 
@@ -545,25 +524,17 @@ mod tests {
     #[test]
     fn scope_checks() {
         let s = scope();
-        let check = |caller: NodeId, frame: Vec<u8>| match gsb::decode_message(&frame) {
-            Ok(Some(GsbMessage::CallRequest(r))) => s.check(caller, &r),
+        let check = |frame: Vec<u8>| match gsb::decode_message(&frame) {
+            Ok(Some(GsbMessage::CallRequest(r))) => s.check(&r),
             _ => unreachable!(),
         };
         let p = node(P);
-        assert_eq!(
-            check(node(R), call("Exec")).unwrap(),
-            "/public/exeunit/act/Exec"
-        );
-        // Another sender, or one that claims to be someone else.
-        assert!(check(node(9), call("Exec")).is_err());
-        let claims_r = request(
-            node(9),
-            &format!("/net/{p}/exeunit/act/Exec"),
-            vec![],
-            false,
-        );
-        assert!(check(node(R), claims_r.clone()).is_err());
-        assert!(check(node(9), claims_r).is_err());
+        assert_eq!(check(call("Exec")).unwrap(), "/public/exeunit/act/Exec");
+        // A request that names someone else as its caller, or no node.
+        for caller in [node(9).to_string(), String::new(), "R".into()] {
+            let frame = request(caller, &format!("/net/{p}/exeunit/act/Exec"), vec![], false);
+            assert!(check(frame).is_err());
+        }
         // Another activity or provider, a push, a call not allowed.
         for frame in [
             request(
@@ -586,7 +557,7 @@ mod tests {
                 false,
             ),
         ] {
-            assert!(check(node(R), frame).is_err());
+            assert!(check(frame).is_err());
         }
     }
 
@@ -595,17 +566,13 @@ mod tests {
         CallServer::new(scope(), limits)
     }
 
-    /// Runs one stream: `request` comes from `from`, the replies are read
-    /// back as GSB replies.
-    async fn run(
-        server: Arc<CallServer>,
-        from: NodeId,
-        request: Vec<u8>,
-    ) -> (Outcome, Vec<(Reply, bool)>) {
+    /// Runs one stream with `request`; the replies are read back as GSB
+    /// replies.
+    async fn run(server: Arc<CallServer>, request: Vec<u8>) -> (Outcome, Vec<(Reply, bool)>) {
         let (mut client, server_side) = duplex(1 << 20);
         let (mut recv, mut send) = tokio::io::split(server_side);
         client.write_all(&request).await.unwrap();
-        let outcome = server.serve_call(from, &mut recv, &mut send).await;
+        let outcome = server.serve_call(&mut recv, &mut send).await;
         // Both halves: the client then reads to the end.
         drop((recv, send));
         (outcome, read_replies(&mut client).await)
@@ -640,7 +607,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let (outcome, replies) = run(server.clone(), node(R), call("StreamExecBatchResults")).await;
+        let (outcome, replies) = run(server.clone(), call("StreamExecBatchResults")).await;
         answer.await.unwrap();
         assert_eq!(outcome, Outcome::Answered);
         assert!(matches!(&replies[0], (Ok(ResponseChunk::Part(d)), false) if d == &[1]));
@@ -656,7 +623,7 @@ mod tests {
                 .send(Err(Error::NoEndpoint("/public/exeunit/act/Exec".into())))
                 .await;
         });
-        let (outcome, replies) = run(server, node(R), call("Exec")).await;
+        let (outcome, replies) = run(server, call("Exec")).await;
         assert_eq!(outcome, Outcome::Answered);
         assert!(matches!(
             &replies[..],
@@ -668,53 +635,37 @@ mod tests {
     async fn refusals_are_not_dispatched() {
         let p = node(P);
         let cases = [
-            // Not the requestor.
-            (node(9), call("Exec")),
-            // Claims another caller.
-            (
-                node(R),
-                request(
-                    node(9),
-                    &format!("/net/{p}/exeunit/act/Exec"),
-                    vec![],
-                    false,
-                ),
+            // Names another caller.
+            request(
+                node(9),
+                &format!("/net/{p}/exeunit/act/Exec"),
+                vec![],
+                false,
             ),
             // Another activity, a call not allowed, a push.
-            (
+            request(node(R), &format!("/net/{p}/exeunit/b/Exec"), vec![], false),
+            request(
                 node(R),
-                request(node(R), &format!("/net/{p}/exeunit/b/Exec"), vec![], false),
+                &format!("/net/{p}/exeunit/act/GetUsage"),
+                vec![],
+                false,
             ),
-            (
-                node(R),
-                request(
-                    node(R),
-                    &format!("/net/{p}/exeunit/act/GetUsage"),
-                    vec![],
-                    false,
-                ),
-            ),
-            (
-                node(R),
-                request(node(R), &format!("/net/{p}/exeunit/act/Exec"), vec![], true),
-            ),
-            // A file stream, a broadcast.
-            (node(R), crate::proto::PREAMBLE.to_vec()),
-            (
-                node(R),
-                gsb::encode_message(GsbMessage::BroadcastRequest(
-                    ya_sb_proto::BroadcastRequest {
-                        caller: node(R).to_string(),
-                        topic: "t".into(),
-                        data: vec![],
-                    },
-                ))
-                .unwrap(),
-            ),
+            request(node(R), &format!("/net/{p}/exeunit/act/Exec"), vec![], true),
+            // Not GSB (the preamble of the file streams of version 1), a
+            // broadcast.
+            vec![0xD7, b'G', b'D', 0x01],
+            gsb::encode_message(GsbMessage::BroadcastRequest(
+                ya_sb_proto::BroadcastRequest {
+                    caller: node(R).to_string(),
+                    topic: "t".into(),
+                    data: vec![],
+                },
+            ))
+            .unwrap(),
         ];
-        for (from, frame) in cases {
+        for frame in cases {
             let (server, mut calls) = server(Limits::default());
-            let (outcome, replies) = run(server.clone(), from, frame).await;
+            let (outcome, replies) = run(server.clone(), frame).await;
             assert_eq!(outcome, Outcome::Refused(codes::NOT_ADMITTED));
             assert!(replies.is_empty());
             assert!(calls.try_recv().is_err(), "dispatched");
@@ -730,7 +681,7 @@ mod tests {
         };
         let (server, mut calls) = server(limits);
         // Only the length: the refusal does not wait for the body.
-        let (outcome, _) = run(server, node(R), 1001u32.to_be_bytes().to_vec()).await;
+        let (outcome, _) = run(server, 1001u32.to_be_bytes().to_vec()).await;
         assert_eq!(outcome, Outcome::Refused(codes::BUSY));
         assert!(calls.try_recv().is_err());
     }
@@ -744,14 +695,14 @@ mod tests {
         let (mut recv, mut send) = tokio::io::split(server_side);
         client.write_all(&frame).await.unwrap();
         let started = tokio::time::Instant::now();
-        let outcome = server.serve_call(node(R), &mut recv, &mut send).await;
+        let outcome = server.serve_call(&mut recv, &mut send).await;
         assert_eq!(outcome, Outcome::Refused(codes::TIMED_OUT));
         assert_eq!(started.elapsed(), Duration::from_secs(10));
         assert!(calls.try_recv().is_err());
         // Nothing at all.
         let (_client, server_side) = duplex(1 << 16);
         let (mut recv, mut send) = tokio::io::split(server_side);
-        let outcome = server.serve_call(node(R), &mut recv, &mut send).await;
+        let outcome = server.serve_call(&mut recv, &mut send).await;
         assert_eq!(outcome, Outcome::Refused(codes::TIMED_OUT));
         assert_eq!(server.stats().failed.load(Ordering::Relaxed), 2);
     }
@@ -774,13 +725,13 @@ mod tests {
             let server = server.clone();
             running.push(tokio::spawn(async move {
                 let (mut recv, mut send) = tokio::io::split(server_side);
-                server.serve_call(node(R), &mut recv, &mut send).await
+                server.serve_call(&mut recv, &mut send).await
             }));
         }
         let first = calls.recv().await.unwrap();
         let second = calls.recv().await.unwrap();
         // A third stream: no slot.
-        let (outcome, _) = run(server.clone(), node(R), call("Exec")).await;
+        let (outcome, _) = run(server.clone(), call("Exec")).await;
         assert_eq!(outcome, Outcome::Refused(codes::BUSY));
 
         // The first call's handler took its message (permit released), and
@@ -800,7 +751,7 @@ mod tests {
             vec![0; call("Exec").len() + 20],
             false,
         );
-        let (outcome, _) = run(server.clone(), node(R), big).await;
+        let (outcome, _) = run(server.clone(), big).await;
         assert_eq!(outcome, Outcome::Refused(codes::BUSY));
         let answer = tokio::spawn(async move {
             let call = calls.recv().await.unwrap();
@@ -810,7 +761,7 @@ mod tests {
                 .unwrap();
             calls
         });
-        let (outcome, _) = run(server.clone(), node(R), call("Exec")).await;
+        let (outcome, _) = run(server.clone(), call("Exec")).await;
         assert_eq!(outcome, Outcome::Answered);
         let _calls = answer.await.unwrap();
         drop(second);
@@ -828,7 +779,7 @@ mod tests {
             .unwrap();
         let task = tokio::spawn(async move {
             let (mut recv, mut send) = tokio::io::split(server_side);
-            server.serve_call(node(R), &mut recv, &mut send).await
+            server.serve_call(&mut recv, &mut send).await
         });
         let call = calls.recv().await.unwrap();
         drop(client);
@@ -863,14 +814,12 @@ mod tests {
             let gone = async {
                 let _ = gone_rx.await;
             };
-            serving
-                .serve_call_until(node(R), &mut recv, &mut send, gone)
-                .await
+            serving.serve_call_until(&mut recv, &mut send, gone).await
         });
         // Dispatched; the handler says nothing and the client stays open.
         let silent = calls.recv().await.unwrap();
         // The only slot is taken.
-        let (outcome, _) = run(server.clone(), node(R), call("Exec")).await;
+        let (outcome, _) = run(server.clone(), call("Exec")).await;
         assert_eq!(outcome, Outcome::Refused(codes::BUSY));
 
         gone_tx.send(()).unwrap();
@@ -882,7 +831,7 @@ mod tests {
             let call = calls.recv().await.unwrap();
             let _ = call.replies.send(Ok(ResponseChunk::Full(vec![1]))).await;
         });
-        let (outcome, _) = run(server, node(R), call("Exec")).await;
+        let (outcome, _) = run(server, call("Exec")).await;
         assert_eq!(outcome, Outcome::Answered);
         answer.await.unwrap();
         drop(client);

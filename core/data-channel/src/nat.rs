@@ -1,40 +1,40 @@
 //! Who sends the first packet of a direct path.
 //!
-//! The ExeUnit dials the requestor with the requestor's record, so iroh sends
-//! the QUIC Initial to the requestor's direct addresses at once, before the
-//! requestor knows of the ExeUnit. A requestor behind a NAT then receives a
-//! packet on its NAT's public address that matches no mapping. A Linux NAT
-//! that does not drop such packets on input (plain masquerade, no input
-//! filter) takes it for itself: it answers ICMP port unreachable and keeps a
-//! conntrack entry for that address pair. When the requestor's own packets
-//! to the ExeUnit go out later (QUIC NAT traversal), the masquerade cannot
-//! use the same public port for them and picks another one. A stateful
-//! firewall in front of the ExeUnit (e.g. ufw) drops packets from that
-//! port, and the ExeUnit keeps sending to the old one: the connection stays
-//! on the relay for good. Measured between a public provider with ufw and a
-//! requestor behind such a NAT (port-restricted cone): every data channel
-//! stayed relayed, while a golem-p2p connection from the requestor's host to
-//! the same provider, dialed from behind the NAT, went direct.
+//! A dial sends its QUIC Initial to the other side's direct addresses at
+//! once. Toward a side behind a NAT, that first packet arrives on the NAT's
+//! public address and matches no mapping. A Linux NAT that does not drop
+//! such packets on input (plain masquerade, no input filter) takes it for
+//! itself: it answers ICMP port unreachable and keeps a conntrack entry for
+//! that address pair. When the packets of the side behind the NAT go out
+//! later (QUIC NAT traversal), the masquerade cannot use the same public
+//! port for them and picks another one. A stateful firewall in front of the
+//! dialer (e.g. ufw) drops packets from that port, and the dialer keeps
+//! sending to the old one: the connection stays on the relay for good.
+//! Measured between a public provider with ufw and a requestor behind such
+//! a NAT (port-restricted cone): every link stayed relayed, while a
+//! connection dialed from behind the NAT to the same provider went direct.
 //!
-//! So the side behind the NAT has to send first. A requestor behind a NAT
-//! therefore sends a few packets from its endpoint's socket to the ExeUnit's
-//! direct addresses ([`open_nat`]) before it answers the offer; the ExeUnit
-//! dials only after the answer, so its first packet finds the mapping in
-//! place. A requestor with a public address does nothing: an ExeUnit behind
-//! a NAT then sends first itself, as any golem-p2p dialer behind a NAT does.
+//! So the side behind the NAT has to send first. The requestor dials the
+//! ExeUnit only after `ConnectEndpoint` was answered, and the provider's
+//! yagna answers only after the ExeUnit admitted the requestor's endpoint:
+//! an ExeUnit behind a NAT sends a few packets from its endpoint's socket
+//! to the requestor's direct addresses ([`open_nat`]) before that, so the
+//! requestor's first packet finds the mapping in place. It does so again
+//! when a connection of the requestor closes, before the requestor redials.
+//! An ExeUnit with a public address does nothing: a requestor behind a NAT
+//! sends first anyway, as the dialer.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
-use golem_p2p::iroh::endpoint::ConnectOptions;
-use golem_p2p::iroh::{EndpointAddr, TransportAddr};
-use golem_p2p::{Endpoint, VerifiedRecord};
+use iroh::endpoint::ConnectOptions;
+use iroh::{Endpoint, EndpointAddr, TransportAddr};
 
-/// ALPN of the opening attempt. No endpoint serves it: if the packets reach
-/// the ExeUnit, its endpoint refuses them in the TLS handshake.
-pub const OPEN_NAT_ALPN: &[u8] = b"ya-data-channel/open-nat/1";
+/// ALPN of the opening attempt. No endpoint serves it: a requestor's
+/// endpoint refuses the attempt before the TLS handshake.
+pub const OPEN_NAT_ALPN: &[u8] = b"yagna/exeunit-link/open-nat/1";
 /// The attempt is kept this long: its retransmissions keep the mapping
-/// fresh until the ExeUnit has dialed.
+/// fresh until the requestor has dialed.
 pub const OPEN_NAT_FOR: Duration = Duration::from_secs(3);
 const OPEN_NAT_SEND: Duration = Duration::from_millis(10);
 
@@ -56,11 +56,11 @@ fn is_local(ip: IpAddr) -> bool {
     UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
 }
 
-/// Whether the endpoint of `record` (our own) is behind a NAT on IPv4: the
-/// record lists a public IPv4 address that is on no local interface, i.e.
-/// one the relays saw (QUIC address discovery).
-pub fn behind_nat(record: &VerifiedRecord) -> bool {
-    behind_nat_with(&record.record().direct_addrs, is_local)
+/// Whether an endpoint with the direct addresses `addrs` (our own) is
+/// behind a NAT on IPv4: they include a public IPv4 address that is on no
+/// local interface, i.e. one the relays saw (QUIC address discovery).
+pub fn behind_nat(addrs: &[SocketAddr]) -> bool {
+    behind_nat_with(addrs, is_local)
 }
 
 fn behind_nat_with(addrs: &[SocketAddr], is_local: impl Fn(IpAddr) -> bool) -> bool {
@@ -76,25 +76,21 @@ fn behind_nat_with(addrs: &[SocketAddr], is_local: impl Fn(IpAddr) -> bool) -> b
 /// new connection's Initial to all addresses it was given); the attempt
 /// itself runs on, in the background, for [`OPEN_NAT_FOR`], and never
 /// completes a handshake. Returns the number of addresses.
-pub async fn open_nat(ep: &Endpoint, peer: &VerifiedRecord) -> usize {
-    let addrs = peer.record().direct_addrs.clone();
+pub async fn open_nat(ep: &Endpoint, peer: &EndpointAddr) -> usize {
+    let addrs: Vec<SocketAddr> = peer.ip_addrs().copied().collect();
     if addrs.is_empty() {
         return 0;
     }
     let n = addrs.len();
-    let target = EndpointAddr::from_parts(
-        peer.endpoint_id(),
-        addrs.iter().copied().map(TransportAddr::Ip),
-    );
+    let target = EndpointAddr::from_parts(peer.id, addrs.iter().copied().map(TransportAddr::Ip));
     match ep
-        .iroh()
         .connect_with_opts(target, OPEN_NAT_ALPN, ConnectOptions::new())
         .await
     {
         Ok(connecting) => {
             log::debug!(
-                "Data channel: opening the NAT toward endpoint {} at {:?}",
-                peer.endpoint_id().fmt_short(),
+                "ExeUnit link: opening the NAT toward endpoint {} at {:?}",
+                peer.id.fmt_short(),
                 addrs
             );
             tokio::spawn(async move {
@@ -102,15 +98,15 @@ pub async fn open_nat(ep: &Endpoint, peer: &VerifiedRecord) -> usize {
                 let _ = tokio::time::timeout(OPEN_NAT_FOR, connecting).await;
             });
             // The Initial is queued; let the endpoint's driver send it. The
-            // ExeUnit's first packet cannot come sooner than a round trip
+            // requestor's first packet cannot come sooner than a round trip
             // through the provider anyway.
             tokio::time::sleep(OPEN_NAT_SEND).await;
             n
         }
         Err(e) => {
             log::debug!(
-                "Data channel: cannot open the NAT toward endpoint {}: {e}",
-                peer.endpoint_id().fmt_short()
+                "ExeUnit link: cannot open the NAT toward endpoint {}: {e}",
+                peer.id.fmt_short()
             );
             0
         }
@@ -126,7 +122,7 @@ mod tests {
     }
 
     #[test]
-    fn nat_from_the_record() {
+    fn nat_from_the_addresses() {
         let local = |ip: IpAddr| ip == "1.2.3.4".parse::<IpAddr>().unwrap();
         // Public address on an interface (and IPv6): not behind a NAT.
         assert!(!behind_nat_with(

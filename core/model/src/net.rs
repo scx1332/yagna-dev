@@ -347,31 +347,40 @@ pub mod local {
         /// above apply to it.
         #[serde(default)]
         pub exeunit_endpoint: bool,
+        /// Which addresses of this machine an endpoint's ticket lists:
+        /// `public` (also when empty) or `all`.
+        #[serde(default)]
+        pub addresses: String,
     }
 
-    /// Requestor: the ExeUnit endpoint of a `Create` answer, for the calls
-    /// of the activity. The activity service sends the agreement's parties
-    /// as its market has them; the net checks the voucher and the record
-    /// against them and dials the endpoint. Refused when the net does not
-    /// use ExeUnit endpoints: calls then take the provider's yagna.
+    /// How long `Create` of the requestor's activity service waits, after
+    /// the provider's answer, for the link to the ExeUnit
+    /// ([`ConnectExeUnitLink`]), in all.
+    pub const EXEUNIT_LINK_CONNECT_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Requestor: the `Create` answer says the ExeUnit runs an endpoint of
+    /// its own. The net asks the provider for it (`ConnectEndpoint`, with
+    /// the ticket of the net's endpoint), checks the voucher against the
+    /// agreement's parties as the activity service sends them, and dials
+    /// it. Answers once connected (`true`), or after
+    /// [`EXEUNIT_LINK_CONNECT_BOUND`] or when the net gave up (`false`);
+    /// the link keeps redialing in the background, and until it is up the
+    /// calls take the provider's yagna. Refused when the net does not use
+    /// ExeUnit endpoints.
     #[derive(Clone, Debug, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
-    pub struct AdmitExeUnitEndpoint {
+    pub struct ConnectExeUnitLink {
         pub activity_id: String,
         pub agreement_id: String,
         pub requestor_id: NodeId,
         pub provider_id: NodeId,
-        /// The offer of the `Create` answer.
-        #[serde(with = "serde_bytes")]
-        pub voucher: Vec<u8>,
-        #[serde(with = "serde_bytes")]
-        pub record: Vec<u8>,
+        /// Link protocol versions the ExeUnit speaks.
         pub versions: Vec<u16>,
     }
 
-    impl RpcMessage for AdmitExeUnitEndpoint {
-        const ID: &'static str = "AdmitExeUnitEndpoint";
-        type Item = ();
+    impl RpcMessage for ConnectExeUnitLink {
+        const ID: &'static str = "ConnectExeUnitLink";
+        type Item = bool;
         type Error = GenericNetError;
     }
 

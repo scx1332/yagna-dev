@@ -45,6 +45,8 @@ async-stream = "0.3.5"
 
 [dev-dependencies]
 ya-sb-router = { workspace = true }
+# Keys that sign vouchers as the identity service does
+ya-data-channel = { workspace = true, features = ["testing"] }
 
 actix-rt = "2.7"
 

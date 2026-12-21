@@ -3,18 +3,22 @@
 //! * Provider: what the ExeUnits ask before they start an endpoint of
 //!   their own (`GetDataChannelConfig`): whether to, and which relays it
 //!   uses.
-//! * Requestor: the activity service hands over the endpoint of a `Create`
-//!   answer (`AdmitExeUnitEndpoint`, see [`requestor`]); the allowlisted
-//!   calls of that activity (`Exec` and the batch result calls) then go
-//!   straight to the ExeUnit, on a golem-p2p endpoint of the requestor
-//!   identity. Every other call, and every call of an activity
-//!   without a link, goes through this net as before.
+//! * Requestor: a `Create` answer says the ExeUnit runs an endpoint of its
+//!   own; the activity service has the link connected
+//!   (`ConnectExeUnitLink`, see [`requestor`]). The allowlisted calls of
+//!   that activity (`Exec` and the batch result calls) then go straight to
+//!   the ExeUnit, on an iroh endpoint of this process. Every other call,
+//!   and every call of an activity without a link, goes through this net
+//!   as before.
 //!
-//! The endpoints are golem-p2p endpoints apart from this net; their relays
-//! are golem-p2p relays, not the ya-relay server of this net
+//! The endpoints are plain iroh endpoints apart from this net; their relays
+//! are iroh relays, not the ya-relay server of this net
 //! (`YA_NET_RELAY_HOST`). Without a relay they use direct paths only: a
 //! requestor reaches an ExeUnit when it can reach one of its addresses, and
-//! otherwise sends its calls through this net, as before.
+//! otherwise sends its calls through this net, as before. With public
+//! addresses only (`YA_EXEUNIT_ENDPOINT_ADDRESSES`, the default) and no
+//! relay, an ExeUnit behind a NAT has no address to list and registers no
+//! endpoint.
 //!
 //! The settings are read once, when the net starts, and are the same for
 //! both roles; an invalid one turns ExeUnit endpoints off (with a warning)
@@ -28,9 +32,8 @@ use strum::{EnumString, IntoStaticStr};
 use ya_core_model::net;
 use ya_core_model::net::local::{DataChannelConfig, GetDataChannelConfig};
 use ya_core_model::NodeId;
-use ya_data_channel::client::relay_configs;
+use ya_data_channel::endpoint::relay_configs;
 use ya_data_channel::exeunit::CALLS_VERSION;
-use ya_data_channel::golem_p2p;
 use ya_service_bus::typed;
 
 /// The requestor's links: everything that runs on this side.
@@ -47,8 +50,8 @@ pub struct Settings {
     /// and the calls of activities go, as before.
     #[structopt(long, env = "YA_EXEUNIT_ENDPOINT", default_value = "on")]
     pub exeunit_endpoint: Switch,
-    /// golem-p2p relays of those endpoints, and of the requestor's that
-    /// dials them (https URLs, comma separated). A URL may be followed by
+    /// iroh relays of those endpoints, and of the requestor's that dials
+    /// them (https URLs, comma separated). A URL may be followed by
     /// `quic=PORT` or `quic=off`: the UDP port of the relay's QUIC address
     /// discovery, or none. None by default: direct paths only.
     #[structopt(long, env = "YA_EXEUNIT_ENDPOINT_RELAYS", use_delimiter = true)]
@@ -63,6 +66,15 @@ pub struct Settings {
     /// a relay.
     #[structopt(long, env = "YA_EXEUNIT_ENDPOINT_TRANSPORT", default_value = "auto")]
     pub exeunit_endpoint_transport: Transport,
+    /// Which addresses of this machine the endpoints list in their tickets,
+    /// which the other side gets: `public` (only those reachable from the
+    /// internet: no private, link-local, loopback or shared address, none
+    /// on a VPN interface; public addresses the relays saw stay) or `all`
+    /// (nodes on one LAN, tests on one machine). Hole punching still shows
+    /// a connected peer every address of this machine; only `relay-only`
+    /// shows none.
+    #[structopt(long, env = "YA_EXEUNIT_ENDPOINT_ADDRESSES", default_value = "public")]
+    pub exeunit_endpoint_addresses: Addresses,
 }
 
 /// An `off`/`on` switch.
@@ -83,6 +95,15 @@ pub enum Transport {
     RelayOnly,
 }
 
+/// `YA_EXEUNIT_ENDPOINT_ADDRESSES`, as `DataChannelConfig` names it.
+#[derive(EnumString, IntoStaticStr, Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[strum(serialize_all = "kebab-case")]
+pub enum Addresses {
+    #[default]
+    Public,
+    All,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -90,6 +111,7 @@ impl Default for Settings {
             exeunit_endpoint_relays: Vec::new(),
             exeunit_endpoint_relay_ca: None,
             exeunit_endpoint_transport: Transport::Auto,
+            exeunit_endpoint_addresses: Addresses::Public,
         }
     }
 }
@@ -108,6 +130,7 @@ fn off() -> DataChannelConfig {
         transport: "auto".into(),
         versions: Vec::new(),
         exeunit_endpoint: false,
+        addresses: "public".into(),
     }
 }
 
@@ -137,6 +160,7 @@ pub fn config_answer(settings: &Settings) -> Result<DataChannelConfig, String> {
         transport: <&str>::from(settings.exeunit_endpoint_transport).into(),
         versions: vec![CALLS_VERSION],
         exeunit_endpoint: true,
+        addresses: <&str>::from(settings.exeunit_endpoint_addresses).into(),
     })
 }
 
@@ -156,15 +180,19 @@ pub struct LinkCounters {
     pub failed_calls: u64,
     /// Dials of a link after its first one.
     pub redials: u64,
-    /// Current offers given by providers (`GetEndpoint`) and taken.
+    /// Offers taken from providers (`ConnectEndpoint`) after the first
+    /// one of a link.
     pub refreshed_offers: u64,
     /// Links now.
     pub links: usize,
     /// Links with a connection now.
     pub connected: usize,
-    /// Endpoints of the links now, one per requestor identity: bound, being
-    /// bound, or failed (bound again for the next offer).
+    /// The links' endpoint now, one for the process: bound, being bound,
+    /// or failed (bound again for the next link); 0 or 1.
     pub endpoints: usize,
+    /// Connection attempts that endpoint refused before their handshake,
+    /// the NAT openings of ExeUnits among them.
+    pub refused_attempts: u64,
 }
 
 /// The counters of the requestor's links since the start of the process.
@@ -179,27 +207,23 @@ pub(crate) fn link_for(caller: NodeId, remote: NodeId, address: &str) -> Option<
     requestor::link_for(caller, remote, address)
 }
 
-fn to_p2p(id: NodeId) -> golem_p2p::NodeId {
-    golem_p2p::NodeId::from_bytes(id.into_array())
-}
-
-fn from_p2p(id: golem_p2p::NodeId) -> NodeId {
-    NodeId::from(*id.as_bytes())
-}
-
 /// Answers `GetDataChannelConfig` with `settings`, and admits the
 /// requestor's links with them.
 pub fn bind(settings: &Settings) {
     let config = config_answer(settings);
     match &config {
         Ok(answer) if answer.relay_urls.is_empty() => {
-            log::info!("ExeUnit endpoints on, without a relay: direct paths only");
+            log::info!(
+                "ExeUnit endpoints on, without a relay: direct paths only ({} addresses)",
+                answer.addresses
+            );
         }
         Ok(answer) => {
             log::info!(
-                "ExeUnit endpoints on, relays {:?} ({})",
+                "ExeUnit endpoints on, relays {:?} ({}, {} addresses)",
                 answer.relay_urls,
-                answer.transport
+                answer.transport,
+                answer.addresses
             );
         }
         Err(reason) => {
@@ -260,6 +284,7 @@ mod tests {
             assert!(settings.exeunit_endpoint_relays.is_empty());
             assert_eq!(settings.exeunit_endpoint_relay_ca, None);
             assert_eq!(settings.exeunit_endpoint_transport, Transport::Auto);
+            assert_eq!(settings.exeunit_endpoint_addresses, Addresses::Public);
         }
         let answer = config_answer(&Settings::default()).unwrap();
         assert!(answer.exeunit_endpoint);
@@ -267,6 +292,7 @@ mod tests {
         assert_eq!(answer.relay_ca_pem, None);
         assert_eq!(answer.transport, "auto");
         assert_eq!(answer.versions, vec![CALLS_VERSION]);
+        assert_eq!(answer.addresses, "public");
     }
 
     #[test]
@@ -279,6 +305,8 @@ mod tests {
             "https://relay.example:8443/,quic=7843",
             "--exeunit-endpoint-transport",
             "relay-only",
+            "--exeunit-endpoint-addresses",
+            "all",
         ])
         .unwrap();
         assert_eq!(settings.exeunit_endpoint, Switch::Off);
@@ -287,7 +315,9 @@ mod tests {
             relays(&["https://relay.example:8443/", "quic=7843"])
         );
         assert_eq!(settings.exeunit_endpoint_transport, Transport::RelayOnly);
+        assert_eq!(settings.exeunit_endpoint_addresses, Addresses::All);
         assert!(Settings::from_iter_safe(["", "--exeunit-endpoint", "maybe"]).is_err());
+        assert!(Settings::from_iter_safe(["", "--exeunit-endpoint-addresses", "lan"]).is_err());
     }
 
     #[test]
@@ -301,15 +331,24 @@ mod tests {
         assert!(answer.exeunit_endpoint);
         assert_eq!(answer.relay_urls, with_relay.exeunit_endpoint_relays);
         assert_eq!(answer.transport, "relay-only");
+        let all = Settings {
+            exeunit_endpoint_addresses: Addresses::All,
+            ..Default::default()
+        };
+        assert_eq!(config_answer(&all).unwrap().addresses, "all");
 
-        // Off: switched off, a broken relay item, relay-only without a
-        // relay, a CA that cannot be read.
+        // Off: switched off, a broken relay item, a relay that is not
+        // https, relay-only without a relay, a CA that cannot be read.
         let switched_off = Settings {
             exeunit_endpoint: Switch::Off,
             ..with_relay.clone()
         };
         let broken = Settings {
             exeunit_endpoint_relays: relays(&["quic=1"]),
+            ..Default::default()
+        };
+        let plain_http = Settings {
+            exeunit_endpoint_relays: relays(&["http://relay.example:8080/"]),
             ..Default::default()
         };
         let no_relay = Settings {
@@ -320,7 +359,7 @@ mod tests {
             exeunit_endpoint_relay_ca: Some("/nonexistent/relay-ca.pem".into()),
             ..Default::default()
         };
-        for settings in [switched_off, broken, no_relay, no_ca] {
+        for settings in [switched_off, broken, plain_http, no_relay, no_ca] {
             assert!(config_answer(&settings).is_err(), "{:?}", settings);
         }
     }

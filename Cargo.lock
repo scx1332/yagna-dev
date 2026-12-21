@@ -3728,28 +3728,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "golem-p2p"
-version = "0.1.0"
-source = "git+https://github.com/golemfactory/golem-p2p?rev=814c0a1ec8d5985a63c17df6521461660a65529c#814c0a1ec8d5985a63c17df6521461660a65529c"
-dependencies = [
- "hex",
- "iroh",
- "k256",
- "n0-future",
- "netwatch",
- "postcard",
- "rand 0.10.3",
- "serde",
- "sha2 0.11.3",
- "sha3 0.12.0",
- "thiserror 2.0.17",
- "tokio",
- "tokio-util",
- "tracing",
- "url",
-]
-
-[[package]]
 name = "golemsp"
 version = "0.3.0"
 dependencies = [
@@ -3966,6 +3944,7 @@ dependencies = [
  "atomic-polyfill",
  "hash32",
  "rustc_version",
+ "serde",
  "spin 0.9.8",
  "stable_deref_trait",
 ]
@@ -4844,6 +4823,20 @@ dependencies = [
  "url",
  "webpki-roots 1.0.11",
  "ws_stream_wasm",
+]
+
+[[package]]
+name = "iroh-tickets"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da53233419ca36bf521ed45683b7748366f9b233032891eefc2d70567a84ac54"
+dependencies = [
+ "data-encoding",
+ "derive_more 2.1.1",
+ "iroh-base",
+ "n0-error",
+ "postcard",
+ "serde",
 ]
 
 [[package]]
@@ -6789,6 +6782,7 @@ dependencies = [
  "cobs",
  "embedded-io 0.4.0",
  "embedded-io 0.6.1",
+ "heapless",
  "postcard-derive",
  "serde",
 ]
@@ -11528,12 +11522,12 @@ dependencies = [
 name = "ya-data-channel"
 version = "0.1.0"
 dependencies = [
- "bytes 1.11.1",
  "env_logger 0.7.1",
  "ethsign",
  "futures 0.3.31",
- "golem-p2p",
- "hex",
+ "iroh",
+ "iroh-tickets",
+ "k256",
  "log",
  "netwatch",
  "postcard",
@@ -11541,11 +11535,11 @@ dependencies = [
  "rand 0.8.8",
  "rustls-pki-types",
  "serde",
- "serde_json",
  "sha2 0.11.3",
  "sha3 0.12.0",
  "thiserror 1.0.69",
  "tokio",
+ "ya-client-model",
  "ya-sb-proto",
  "ya-service-bus",
 ]

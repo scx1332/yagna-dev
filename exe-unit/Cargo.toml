@@ -104,6 +104,7 @@ ya-runtime-api = {version = "0.7", path = "runtime-api", features = [
 ya-sb-router = {workspace = true}
 # The provider's side of the ExeUnit's endpoint, in its tests
 ya-activity.workspace = true
+ya-data-channel = {workspace = true, features = ["testing"]}
 ya-core-model = {workspace = true, features = ["identity", "market"]}
 ya-net.workspace = true
 ya-persistence.workspace = true

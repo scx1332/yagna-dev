@@ -26,6 +26,12 @@ pub mod exeunit {
         format!("/public/exeunit/{}", activity_id)
     }
 
+    /// Local exeunit bus address for given `activity_id`, for the
+    /// provider's yagna only ([`super::local::AdmitRequestorEndpoint`]).
+    pub fn local_bus_id(activity_id: &str) -> String {
+        format!("/local/exeunit/{}", activity_id)
+    }
+
     /// Public network VPN bus address for given `network_id`.
     pub fn network_id(network_id: &str) -> String {
         format!("/public/vpn/{}", network_id)
@@ -57,10 +63,11 @@ impl RpcMessage for Create {
 pub struct CreateResponse {
     pub activity_id: String,
     pub credentials: Option<local::Credentials>,
-    /// The ExeUnit's own endpoint, vouched for by the provider. Older
-    /// requestors skip the unknown key. Boxed: most answers have none.
+    /// The ExeUnit runs an endpoint of its own for the requestor's calls;
+    /// the requestor connects to it with `ConnectEndpoint`. Older
+    /// requestors skip the unknown key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint: Option<Box<DataChannelOffer>>,
+    pub endpoint: Option<ExeUnitEndpoint>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,10 +92,10 @@ impl CreateResponseCompat {
         }
     }
 
-    pub fn endpoint(&self) -> Option<&DataChannelOffer> {
+    pub fn endpoint(&self) -> Option<&ExeUnitEndpoint> {
         match self {
             Self::ActivityId(_) => None,
-            Self::Response(r) => r.endpoint.as_deref(),
+            Self::Response(r) => r.endpoint.as_ref(),
         }
     }
 }
@@ -155,21 +162,26 @@ impl RpcMessage for GetUsage {
     type Error = RpcMessageError;
 }
 
-/// The current offer of the activity's ExeUnit endpoint: a new voucher and
-/// the endpoint's latest record, for the agreement's requestor whose
-/// stored record expired or whose redial failed. `None` if the activity
-/// has no endpoint (any more). A provider that does not know the call
-/// answers with a bus error; the requestor then keeps using the provider's
-/// yagna.
+/// The agreement's requestor connects to the activity's ExeUnit endpoint:
+/// the ExeUnit admits the requestor endpoint of `ticket` (in place of any
+/// earlier one) and opens its NAT toward it; then the provider answers with
+/// a new voucher and the ExeUnit endpoint's current ticket. The first
+/// connection and every later one go through this call. `None` if the
+/// activity has no endpoint (any more); the requestor then keeps using the
+/// provider's yagna, as it does when a provider does not know the call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GetEndpoint {
+pub struct ConnectEndpoint {
     pub activity_id: String,
+    /// The requestor endpoint's iroh endpoint ticket.
+    pub ticket: String,
+    /// Link protocol versions the requestor speaks.
+    pub versions: Vec<u16>,
 }
 
-impl RpcMessage for GetEndpoint {
-    const ID: &'static str = "GetActivityEndpoint";
-    type Item = Option<DataChannelOffer>;
+impl RpcMessage for ConnectEndpoint {
+    const ID: &'static str = "ConnectActivityEndpoint";
+    type Item = Option<EndpointOffer>;
     type Error = RpcMessageError;
 }
 
@@ -302,19 +314,26 @@ impl RpcMessage for GetRunningCommand {
     type Error = RpcMessageError;
 }
 
-/// The golem-p2p endpoint of an ExeUnit, vouched for by the agreement's
-/// provider identity. Carried by the `Create` answer
+/// In the `Create` answer: the ExeUnit runs an endpoint of its own
 /// ([`CreateResponse::endpoint`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DataChannelOffer {
+pub struct ExeUnitEndpoint {
+    /// Link protocol versions the ExeUnit speaks.
+    pub versions: Vec<u16>,
+}
+
+/// The answer to [`ConnectEndpoint`]: the ExeUnit's iroh endpoint, vouched
+/// for by the agreement's provider identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointOffer {
     /// `postcard(SignedVoucher)`, see `ya_data_channel::voucher`.
     #[serde(with = "serde_bytes")]
     pub voucher: Vec<u8>,
-    /// The ExeUnit endpoint's signed golem-p2p record.
-    #[serde(with = "serde_bytes")]
-    pub record: Vec<u8>,
-    /// Data channel protocol versions the ExeUnit speaks.
+    /// The ExeUnit endpoint's iroh endpoint ticket.
+    pub ticket: String,
+    /// Link protocol versions the ExeUnit speaks.
     pub versions: Vec<u16>,
 }
 
@@ -435,15 +454,15 @@ pub mod local {
 
     /// The ExeUnit's own endpoint, for the requestor's calls of this
     /// activity. Sent once, before `SetState(Initialized)`; the provider
-    /// vouches for the endpoint and keeps the offer until then. Authorized
-    /// like `SetState`: by knowing the activity ID.
-    #[derive(Clone, Debug, Serialize, Deserialize)]
+    /// keeps it, and says so in the `Create` answer if `Initialized`
+    /// repeats the registration. Authorized like `SetState`: by knowing the
+    /// activity ID.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct RegisterEndpoint {
         pub activity_id: String,
-        /// The ExeUnit endpoint's signed golem-p2p record.
-        #[serde(with = "serde_bytes")]
-        pub record: Vec<u8>,
+        /// The ExeUnit endpoint's iroh endpoint ticket.
+        pub ticket: String,
         pub versions: Vec<u16>,
     }
 
@@ -453,44 +472,56 @@ pub mod local {
         type Error = RpcMessageError;
     }
 
-    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub enum RegisterEndpointResult {
-        /// Provisional: the offer goes to the requestor only if
+        /// Provisional: the requestor learns of the endpoint only if
         /// `SetState(Initialized)` repeats `registration_id`.
         #[serde(rename_all = "camelCase")]
-        Registered {
-            registration_id: String,
-            /// The requestor's signed golem-p2p record, if the provider has
-            /// one; empty if not.
-            #[serde(with = "serde_bytes")]
-            requestor_record: Vec<u8>,
-        },
+        Registered { registration_id: String },
         /// The activity uses the provider's yagna only.
         #[serde(rename_all = "camelCase")]
         Unavailable { reason: String },
     }
 
-    /// A new record of an endpoint registered with `RegisterEndpoint`:
-    /// golem-p2p re-signs it a third of the way through its lifetime and
-    /// when the endpoint's addresses change. The provider keeps the latest
-    /// for the requestor's `GetEndpoint`. The endpoint, its identity and
-    /// instance stay the same, so the voucher does too. Authorized by the
-    /// registration ID.
+    /// A new ticket of an endpoint registered with `RegisterEndpoint`, when
+    /// its addresses changed, or its closure. The endpoint stays the same.
+    /// Authorized by the registration ID.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct UpdateEndpoint {
         pub activity_id: String,
         pub registration_id: String,
-        /// The endpoint's signed golem-p2p record; `None`: the endpoint
+        /// The endpoint's iroh endpoint ticket; `None`: the endpoint
         /// closed.
-        #[serde(default, with = "serde_bytes")]
-        pub record: Option<Vec<u8>>,
+        #[serde(default)]
+        pub ticket: Option<String>,
     }
 
     impl RpcMessage for UpdateEndpoint {
         const ID: &'static str = "UpdateEndpoint";
         type Item = ();
+        type Error = RpcMessageError;
+    }
+
+    /// Served by the ExeUnit, at [`super::exeunit::local_bus_id`], for the
+    /// provider's yagna: the agreement's requestor connects from the
+    /// endpoint of `ticket` (`ConnectEndpoint`). The ExeUnit takes
+    /// connections from that endpoint only, in place of any earlier one,
+    /// and opens its NAT toward it before it answers with its own current
+    /// ticket.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct AdmitRequestorEndpoint {
+        pub activity_id: String,
+        /// The requestor endpoint's iroh endpoint ticket.
+        pub ticket: String,
+    }
+
+    impl RpcMessage for AdmitRequestorEndpoint {
+        const ID: &'static str = "AdmitRequestorEndpoint";
+        /// The ExeUnit endpoint's ticket now.
+        type Item = String;
         type Error = RpcMessageError;
     }
 }
@@ -522,10 +553,22 @@ mod tests {
     use std::sync::Mutex;
     use ya_service_bus::serialization;
 
-    /// The messages as they were before the endpoint fields.
+    /// The messages as they are in 0.18.2.
     mod old {
         use serde::{Deserialize, Serialize};
         use ya_client_model::activity::ActivityState;
+        use ya_client_model::NodeId;
+
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        pub struct Create {
+            pub provider_id: NodeId,
+            pub agreement_id: String,
+            pub timeout: Option<f32>,
+            // secp256k1 - public key
+            #[serde(default)]
+            pub requestor_pub_key: Option<Vec<u8>>,
+        }
 
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -588,11 +631,49 @@ mod tests {
         serialization::from_slice(body).unwrap()
     }
 
-    fn offer() -> DataChannelOffer {
-        DataChannelOffer {
+    fn endpoint() -> ExeUnitEndpoint {
+        ExeUnitEndpoint {
+            versions: vec![2, 3],
+        }
+    }
+
+    fn offer() -> EndpointOffer {
+        EndpointOffer {
             voucher: (0..200u8).collect(),
-            record: vec![0xab; 300],
-            versions: vec![2],
+            ticket: format!("endpoint{}", "a".repeat(100)),
+            versions: vec![3],
+        }
+    }
+
+    /// `Create` is the request of 0.18.2, byte for byte, in every case;
+    /// each side reads the other's.
+    #[test]
+    fn create_request_is_unchanged() {
+        let provider_id: NodeId = "0x95369fc6fd02afeca110b9c32a21fb8ad899ee0a"
+            .parse()
+            .unwrap();
+        for compress in [false, true] {
+            for timeout in [None, Some(30.0)] {
+                for requestor_pub_key in [None, Some(vec![2; 33])] {
+                    let new = Create {
+                        provider_id,
+                        agreement_id: "g1".into(),
+                        timeout,
+                        requestor_pub_key: requestor_pub_key.clone(),
+                    };
+                    let old = old::Create {
+                        provider_id,
+                        agreement_id: "g1".into(),
+                        timeout,
+                        requestor_pub_key,
+                    };
+                    assert_eq!(encode(&new, compress), encode(&old, compress));
+                    let back: Create = decode(&encode(&old, compress));
+                    assert_eq!(back, new);
+                    let back: old::Create = decode(&encode(&new, compress));
+                    assert_eq!(back, old);
+                }
+            }
         }
     }
 
@@ -649,7 +730,7 @@ mod tests {
                 let new = CreateResponseCompat::Response(CreateResponse {
                     activity_id: "a1".into(),
                     credentials,
-                    endpoint: Some(Box::new(offer())),
+                    endpoint: Some(endpoint()),
                 });
                 let expected = old::CreateResponseCompat::Response(old::CreateResponse {
                     activity_id: "a1".into(),
@@ -666,7 +747,7 @@ mod tests {
                     decode(&reply(new.clone(), compress));
                 let back = back.unwrap();
                 assert_eq!(back, new);
-                assert_eq!(back.endpoint(), Some(&offer()));
+                assert_eq!(back.endpoint(), Some(&endpoint()));
             }
         }
     }
@@ -738,16 +819,18 @@ mod tests {
         }
     }
 
-    /// `GetEndpoint` is new (an older provider answers it with a bus
-    /// error): its request and both forms of its answer read back, also
+    /// `ConnectEndpoint` is new (an older provider answers it with a bus
+    /// error): its request and every form of its answer read back, also
     /// with keys a later version may add.
     #[test]
-    fn get_endpoint_compat() {
+    fn connect_endpoint_compat() {
         /// A later requestor's request.
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct LaterRequest {
             activity_id: String,
+            ticket: String,
+            versions: Vec<u16>,
             max_age: u32,
         }
         /// A later provider's offer.
@@ -756,61 +839,93 @@ mod tests {
         struct LaterOffer {
             #[serde(with = "serde_bytes")]
             voucher: Vec<u8>,
-            #[serde(with = "serde_bytes")]
-            record: Vec<u8>,
+            ticket: String,
             versions: Vec<u16>,
             relay_hint: String,
         }
 
         for compress in [false, true] {
-            let request = GetEndpoint {
+            let request = ConnectEndpoint {
                 activity_id: "a1".into(),
+                ticket: "endpointabc".into(),
+                versions: vec![3],
             };
-            let back: GetEndpoint = decode(&encode(&request, compress));
+            let back: ConnectEndpoint = decode(&encode(&request, compress));
             assert_eq!(back, request);
             let later = LaterRequest {
                 activity_id: "a1".into(),
+                ticket: "endpointabc".into(),
+                versions: vec![3],
                 max_age: 5,
             };
-            let back: GetEndpoint = decode(&encode(&later, compress));
+            let back: ConnectEndpoint = decode(&encode(&later, compress));
             assert_eq!(back, request, "compress {compress}");
 
             for answer in [Some(offer()), None] {
-                let back: Result<Option<DataChannelOffer>, RpcMessageError> =
+                let back: Result<Option<EndpointOffer>, RpcMessageError> =
                     decode(&reply(answer.clone(), compress));
                 assert_eq!(back.unwrap(), answer, "compress {compress}");
             }
             let later = LaterOffer {
                 voucher: offer().voucher,
-                record: offer().record,
+                ticket: offer().ticket,
                 versions: offer().versions,
                 relay_hint: "relay".into(),
             };
-            let back: Result<Option<DataChannelOffer>, RpcMessageError> =
+            let back: Result<Option<EndpointOffer>, RpcMessageError> =
                 decode(&reply(Some(later), compress));
             assert_eq!(back.unwrap(), Some(offer()), "compress {compress}");
-            let back: Result<Option<DataChannelOffer>, RpcMessageError> = decode(&encode(
-                &Err::<Option<DataChannelOffer>, _>(RpcMessageError::Forbidden("no".into())),
+            let back: Result<Option<EndpointOffer>, RpcMessageError> = decode(&encode(
+                &Err::<Option<EndpointOffer>, _>(RpcMessageError::Forbidden("no".into())),
                 compress,
             ));
             assert!(matches!(back, Err(RpcMessageError::Forbidden(_))));
         }
     }
 
-    /// `UpdateEndpoint` reads back with a record and without one (the
-    /// endpoint closed).
+    /// The local calls between the provider's yagna and the ExeUnit read
+    /// back: the registration and its answers, the updates with a ticket
+    /// and without one (the endpoint closed), the admission and its answer.
     #[test]
-    fn update_endpoint_compat() {
+    fn local_endpoint_calls_compat() {
         for compress in [false, true] {
-            for record in [Some(vec![0xab; 300]), None] {
+            let register = local::RegisterEndpoint {
+                activity_id: "a1".into(),
+                ticket: "endpointabc".into(),
+                versions: vec![3],
+            };
+            let back: local::RegisterEndpoint = decode(&encode(&register, compress));
+            assert_eq!(back, register);
+            for answer in [
+                local::RegisterEndpointResult::Registered {
+                    registration_id: "r1".into(),
+                },
+                local::RegisterEndpointResult::Unavailable {
+                    reason: "no".into(),
+                },
+            ] {
+                let back: Result<local::RegisterEndpointResult, RpcMessageError> =
+                    decode(&reply(answer.clone(), compress));
+                assert_eq!(back.unwrap(), answer, "compress {compress}");
+            }
+            for ticket in [Some("endpointabc".to_string()), None] {
                 let msg = local::UpdateEndpoint {
                     activity_id: "a1".into(),
                     registration_id: "r1".into(),
-                    record,
+                    ticket,
                 };
                 let back: local::UpdateEndpoint = decode(&encode(&msg, compress));
                 assert_eq!(back, msg, "compress {compress}");
             }
+            let admit = local::AdmitRequestorEndpoint {
+                activity_id: "a1".into(),
+                ticket: "endpointabc".into(),
+            };
+            let back: local::AdmitRequestorEndpoint = decode(&encode(&admit, compress));
+            assert_eq!(back, admit);
+            let back: Result<String, RpcMessageError> =
+                decode(&reply("endpointdef".to_string(), compress));
+            assert_eq!(back.unwrap(), "endpointdef");
         }
     }
 }

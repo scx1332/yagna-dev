@@ -1,55 +1,54 @@
-//! The requestor's end of ExeUnit endpoints.
+//! The requestor's end of ExeUnit links.
 //!
-//! * The activity service hands over the endpoint of a `Create` answer
-//!   (`AdmitExeUnitEndpoint`). [`admit`] checks the voucher against the
-//!   agreement's parties and the record against the voucher; a [`Link`]
-//!   for the activity then keeps a connection to the endpoint
-//!   ([`keep_connected`]). `RevokeExeUnitEndpoint` (on destroy) drops it.
-//! * The links of a requestor identity dial from a golem-p2p endpoint of
-//!   that identity alone, signed through the identity service: an ExeUnit
-//!   serves the agreement's requestor only. The endpoint is bound when the
-//!   first offer for that identity is admitted, has no discovery, publishes
-//!   nothing and serves nothing, and is closed [`LINGER`] after its last
-//!   link ended. A node that never admits an offer binds nothing and starts
-//!   nothing.
-//! * The endpoints and the links run on a runtime of their own
+//! * The activity service asks for the link of an activity whose `Create`
+//!   answer said the ExeUnit runs an endpoint of its own
+//!   (`ConnectExeUnitLink`). A [`Link`] for the activity then keeps a
+//!   connection to the ExeUnit ([`keep_connected`]); the answer waits until
+//!   it is connected, at most [`EXEUNIT_LINK_CONNECT_BOUND`].
+//!   `RevokeExeUnitEndpoint` (on destroy) drops the link.
+//! * Every connection, the first and each one after a loss, starts with
+//!   `ConnectEndpoint` to the provider's yagna over this net, with the
+//!   ticket of our endpoint: the ExeUnit admits that endpoint and opens its
+//!   NAT toward it, and the answer is the ExeUnit's ticket with the
+//!   provider's voucher for it ([`check_offer`]).
+//! * The links dial from one iroh endpoint of this process. It is bound
+//!   with the first link, serves nothing, and is closed [`LINGER`] after
+//!   its last link ended. A node that never gets such a `Create` answer
+//!   binds nothing and starts nothing.
+//! * The endpoint and the links run on a runtime of their own
 //!   ([`Requestor`]); GSB calls are made on the net thread.
 
-use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::future::LocalBoxFuture;
 use tokio::runtime::Handle;
-use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use ya_client_model::market::agreement::State as AgreementState;
-use ya_core_model::activity::{self, DataChannelOffer, GetEndpoint};
+use ya_core_model::activity::{self, ConnectEndpoint, EndpointOffer};
 use ya_core_model::market;
-use ya_core_model::net::local::{AdmitExeUnitEndpoint, DataChannelConfig};
-use ya_core_model::net::{self, RemoteEndpoint};
-use ya_core_model::NodeId;
-use ya_data_channel::client::{relay_configs, relay_tls, CALLS_RECORD_TTL, CONNECT_TIMEOUT};
-use ya_data_channel::exeunit::CALLS_VERSION;
-use ya_data_channel::golem_p2p::iroh::endpoint::ConnectionError;
-use ya_data_channel::golem_p2p::{
-    Direction, Endpoint, Event, Identities, TransportMode, VerifiedRecord,
+use ya_core_model::net::local::{
+    ConnectExeUnitLink, DataChannelConfig, RevokeExeUnitEndpoint, EXEUNIT_LINK_CONNECT_BOUND,
 };
-use ya_data_channel::voucher::{SignedVoucher, Voucher, VoucherRole};
+use ya_core_model::net::{self, GenericNetError, RemoteEndpoint};
+use ya_core_model::NodeId;
+use ya_data_channel::codes;
+use ya_data_channel::endpoint::{
+    decode_ticket, path_of, Addresses, EndpointConfig, RequestorEndpoint, Transport,
+};
+use ya_data_channel::exeunit::CALLS_VERSION;
+use ya_data_channel::iroh::endpoint::ConnectionError;
+use ya_data_channel::iroh::EndpointAddr;
+use ya_data_channel::voucher::{SignedVoucher, VoucherRole};
 use ya_service_bus::{typed, RpcEndpoint};
 
-use ya_core_model::net::local::RevokeExeUnitEndpoint;
-use ya_core_model::net::GenericNetError;
-
-use super::{to_p2p, LinkCounters};
+use super::LinkCounters;
 use link::{BusReceiver, Counters, Link, Links};
-use signer::GsbSigner;
 
 mod link;
-mod signer;
 
-/// Links at once, over all identities.
+/// Links at once.
 const MAX_LINKS: usize = 1024;
 /// Redials of a link wait 1, 2, 4 … s, at most this long.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -57,19 +56,18 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const STABLE: Duration = Duration::from_secs(60);
 /// One dial.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
-/// Failed dials in a row before the provider is asked for the current
-/// offer.
+/// Failed dials in a row before the provider is asked again.
 const REFRESH_AFTER: u32 = 2;
-/// `GetEndpoint` to the provider, over this net.
-const GET_ENDPOINT_TIMEOUT: Duration = Duration::from_secs(30);
+/// `ConnectEndpoint` to the provider, over this net.
+const CONNECT_ENDPOINT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Calls to the services of this node.
 const LOCAL_CALL: Duration = Duration::from_secs(5);
-/// An endpoint without links is closed after this long.
+/// The endpoint without links is closed after this long.
 const LINGER: Duration = Duration::from_secs(300);
-/// How often endpoints without links are looked for.
+/// How often the endpoint is looked at for that.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
-/// The links' endpoints and runtime, once an offer was admitted.
+/// The links, their endpoint and runtime, once a link was asked for.
 static REQUESTOR: Mutex<Option<Arc<Requestor>>> = Mutex::new(None);
 /// Calls of linked activities, for the life of the process.
 static COUNTERS: LazyLock<Arc<Counters>> = LazyLock::new(Default::default);
@@ -82,89 +80,85 @@ fn counters() -> Arc<Counters> {
     COUNTERS.clone()
 }
 
-/// What the links' endpoints are built with: the settings of the
-/// ExeUnits' endpoints.
+/// What the links' endpoint is built with: the settings of the ExeUnits'
+/// endpoints.
 #[derive(Clone, Debug)]
-pub(super) struct Config {
-    relays: Vec<String>,
-    relay_ca_pem: Option<String>,
-    transport: TransportMode,
-}
+pub(super) struct Config(EndpointConfig);
 
 impl Config {
     pub(super) fn of(answer: &DataChannelConfig) -> Config {
-        Config {
+        Config(EndpointConfig {
             relays: answer.relay_urls.clone(),
             relay_ca_pem: answer.relay_ca_pem.clone(),
-            transport: match answer.transport.as_str() {
-                "relay-only" => TransportMode::RelayOnly,
-                _ => TransportMode::DirectAndRelay,
-            },
-        }
+            transport: Transport::named(&answer.transport),
+            addresses: Addresses::named(&answer.addresses),
+            bind_addr: None,
+        })
     }
 }
 
-/// Whether the offer is one for this activity: the voucher signed by the
-/// agreement's provider, in date, for the agreement's requestor, the
-/// agreement and the activity; the record that of the vouched endpoint and
-/// instance, with the vouched identity alone.
+/// Whether `offer` is one for the link's activity: the voucher signed by
+/// the agreement's provider, in date, for the agreement's requestor, the
+/// agreement and the activity; the ticket that of the vouched endpoint.
+/// The address to dial.
 fn check_offer(
-    msg: &AdmitExeUnitEndpoint,
+    link: &Link,
+    offer: &EndpointOffer,
     now: SystemTime,
-) -> Result<(Voucher, VerifiedRecord), String> {
-    if !msg.versions.contains(&CALLS_VERSION) {
+) -> Result<EndpointAddr, String> {
+    if !offer.versions.contains(&CALLS_VERSION) {
         return Err("no common protocol version".into());
     }
-    let voucher = SignedVoucher::verify(&msg.voucher, now).map_err(|e| format!("voucher: {e}"))?;
+    let voucher =
+        SignedVoucher::verify(&offer.voucher, now).map_err(|e| format!("voucher: {e}"))?;
     if voucher.role != VoucherRole::ExeUnit {
         return Err("voucher is not for an ExeUnit".into());
     }
-    if voucher.principal() != to_p2p(msg.provider_id) {
+    if voucher.principal() != link.provider {
         return Err(format!(
             "voucher of {}, not of the provider",
             voucher.principal()
         ));
     }
-    if voucher.counterparty() != to_p2p(msg.requestor_id) {
+    if voucher.counterparty() != link.requestor {
         return Err(format!(
             "voucher for {}, not for the requestor",
             voucher.counterparty()
         ));
     }
-    if voucher.agreement_id != msg.agreement_id {
+    if voucher.agreement_id != link.agreement_id {
         return Err(format!("voucher of agreement {}", voucher.agreement_id));
     }
-    if voucher.activity_id != msg.activity_id {
+    if voucher.activity_id != link.activity_id {
         return Err(format!("voucher of activity {}", voucher.activity_id));
     }
-    let record = VerifiedRecord::verify_at(&msg.record, now).map_err(|e| format!("record: {e}"))?;
-    if record.identities() != [voucher.subject()] {
+    let addr = decode_ticket(&offer.ticket)?;
+    if addr.id.as_bytes() != &voucher.subject_endpoint {
         return Err(format!(
-            "record lists {:?}, not only {}",
-            record.identities(),
-            voucher.subject()
+            "ticket of endpoint {}, not of the vouched one",
+            addr.id.fmt_short()
         ));
     }
-    if record.endpoint_id().as_bytes() != &voucher.subject_endpoint
-        || record.instance_id() != voucher.subject_instance
-    {
-        return Err("record is not of the vouched endpoint".into());
-    }
-    Ok((voucher, record))
+    Ok(addr)
 }
 
-/// Answers `AdmitExeUnitEndpoint` and `RevokeExeUnitEndpoint`. `config`
-/// is `Err` when ExeUnit endpoints are off: every offer is refused.
+/// Answers `ConnectExeUnitLink` and `RevokeExeUnitEndpoint`. `config` is
+/// `Err` when ExeUnit endpoints are off: no link is started.
 pub(super) fn bind(config: Result<Config, String>) {
-    let _ = typed::bind(net::local::BUS_ID, move |msg: AdmitExeUnitEndpoint| {
-        let admitted = admit(config.as_ref().map_err(String::as_str), &msg);
-        if let Err(e) = &admitted {
-            log::debug!(
-                "Net: ExeUnit endpoint of activity {} not admitted: {e}",
-                msg.activity_id
-            );
+    let _ = typed::bind(net::local::BUS_ID, move |msg: ConnectExeUnitLink| {
+        let started = start_link(config.as_ref().map_err(String::as_str), &msg);
+        async move {
+            match started {
+                Ok(link) => Ok(link.connected(EXEUNIT_LINK_CONNECT_BOUND).await),
+                Err(e) => {
+                    log::debug!(
+                        "Net: no link to the ExeUnit of activity {}: {e}",
+                        msg.activity_id
+                    );
+                    Err(GenericNetError(e))
+                }
+            }
         }
-        futures::future::ready(admitted.map_err(GenericNetError))
     });
     let _ = typed::bind(net::local::BUS_ID, |msg: RevokeExeUnitEndpoint| {
         if revoke(&msg.activity_id) {
@@ -177,13 +171,18 @@ pub(super) fn bind(config: Result<Config, String>) {
     });
 }
 
-/// Requestor side, on the net thread: admits the ExeUnit endpoint of a
-/// `Create` answer and starts its link. `config` is `Err` when ExeUnit
-/// endpoints are off.
-fn admit(config: Result<&Config, &str>, msg: &AdmitExeUnitEndpoint) -> Result<(), String> {
+/// Requestor side, on the net thread: starts the link of an activity whose
+/// ExeUnit runs an endpoint. `config` is `Err` when ExeUnit endpoints are
+/// off.
+fn start_link(
+    config: Result<&Config, &str>,
+    msg: &ConnectExeUnitLink,
+) -> Result<Arc<Link>, String> {
     let config = config?;
-    let (voucher, record) = check_offer(msg, SystemTime::now())?;
-    requestor(config)?.add_link(msg, &voucher, record, false)
+    if !msg.versions.contains(&CALLS_VERSION) {
+        return Err("no common protocol version".into());
+    }
+    requestor(config)?.add_link(msg)
 }
 
 /// Requestor side: the activity is over. Whether it had a link.
@@ -194,7 +193,7 @@ fn revoke(activity_id: &str) -> bool {
 
 /// The link a call from `caller` to `remote` may go on: an allowlisted call
 /// of an activity with a link between the two. Calls of a node that never
-/// admitted an offer return at once.
+/// started a link return at once.
 pub(super) fn link_for(caller: NodeId, remote: NodeId, address: &str) -> Option<LinkCall> {
     let requestor = lock(&REQUESTOR).clone()?;
     let activity_id = link::call_activity(address, remote)?;
@@ -208,13 +207,17 @@ pub(super) fn link_for(caller: NodeId, remote: NodeId, address: &str) -> Option<
     })
 }
 
-/// The counters, with the links and endpoints there are now.
+/// The counters, with the links and the endpoint there are now.
 pub(super) fn snapshot() -> LinkCounters {
     let mut counters = COUNTERS.snapshot();
     if let Some(r) = lock(&REQUESTOR).clone() {
         counters.links = r.links.len();
         counters.connected = r.links.connected();
-        counters.endpoints = lock(&r.nodes).len();
+        let node = lock(&r.node);
+        counters.endpoints = node.iter().count();
+        if let Some(BindState::Bound(ep)) = node.as_ref().map(|n| n.state.borrow().clone()) {
+            counters.refused_attempts = ep.refused_attempts();
+        }
     }
     counters
 }
@@ -254,26 +257,27 @@ impl LinkCall {
 #[derive(Clone)]
 enum BindState {
     Binding,
-    Bound(Endpoint),
+    Bound(Arc<RequestorEndpoint>),
     Failed(String),
 }
 
-/// The endpoint of one requestor identity.
+/// The links' endpoint.
 struct Node {
     state: watch::Receiver<BindState>,
-    /// Since when it has had no link.
+    /// Since when there has been no link.
     idle: Option<Instant>,
 }
 
 /// Calls the links need from the services of this node, made on the net
 /// thread.
 enum LocalCall {
-    /// `GetEndpoint` to the provider, over this net.
-    Offer {
+    /// `ConnectEndpoint` to the provider, over this net.
+    Connect {
         requestor: NodeId,
         provider: NodeId,
         activity_id: String,
-        reply: oneshot::Sender<Result<Option<DataChannelOffer>, String>>,
+        ticket: String,
+        reply: oneshot::Sender<Result<Option<EndpointOffer>, String>>,
     },
     /// Whether the market still has the agreement approved; `None` if it
     /// cannot tell.
@@ -283,18 +287,17 @@ enum LocalCall {
     },
 }
 
-/// The links, their endpoints and their runtime.
+/// The links, their endpoint and their runtime.
 struct Requestor {
     rt: Handle,
     config: Config,
-    signer: GsbSigner,
     local: mpsc::Sender<LocalCall>,
-    nodes: Mutex<HashMap<NodeId, Node>>,
+    node: Mutex<Option<Node>>,
     links: Arc<Links>,
     stop: Mutex<Option<oneshot::Sender<()>>>,
 }
 
-/// The requestor side, started on the first call (on the net thread).
+/// The requestor side, started on the first link (on the net thread).
 fn requestor(config: &Config) -> Result<Arc<Requestor>, String> {
     let mut slot = lock(&REQUESTOR);
     if let Some(r) = slot.as_ref().filter(|r| !r.local.is_closed()) {
@@ -344,16 +347,13 @@ fn runtime() -> Result<(Handle, oneshot::Sender<()>), String> {
 impl Requestor {
     fn start(config: Config) -> Result<Arc<Requestor>, String> {
         let (rt, stop) = runtime()?;
-        let (sign_tx, sign_rx) = mpsc::channel(16);
-        tokio::task::spawn_local(signer::serve(sign_rx));
         let (local, local_rx) = mpsc::channel(64);
         tokio::task::spawn_local(serve_local(local_rx));
         let requestor = Arc::new(Requestor {
             rt,
             config,
-            signer: GsbSigner::new(sign_tx),
             local,
-            nodes: Default::default(),
+            node: Default::default(),
             links: Default::default(),
             stop: Mutex::new(Some(stop)),
         });
@@ -370,60 +370,46 @@ impl Requestor {
         }
     }
 
-    fn add_link(
-        self: &Arc<Self>,
-        msg: &AdmitExeUnitEndpoint,
-        voucher: &Voucher,
-        record: VerifiedRecord,
-        refreshed: bool,
-    ) -> Result<(), String> {
+    fn add_link(self: &Arc<Self>, msg: &ConnectExeUnitLink) -> Result<Arc<Link>, String> {
         let link = Link::new(
             msg.activity_id.clone(),
             msg.agreement_id.clone(),
             msg.requestor_id,
             msg.provider_id,
-            voucher.subject(),
-            record.endpoint_id(),
-            record.instance_id(),
         );
         if !self.links.insert(link.clone(), MAX_LINKS) {
             return Err(format!("{MAX_LINKS} links already"));
         }
-        let node = self.node(msg.requestor_id);
-        log::info!(
-            "Net: ExeUnit endpoint {} admitted for activity {}",
-            record.endpoint_id().fmt_short(),
-            msg.activity_id
-        );
+        let node = self.node();
         self.rt
-            .spawn(keep_connected(self.clone(), node, link, record, refreshed));
-        Ok(())
+            .spawn(keep_connected(self.clone(), node, link.clone()));
+        Ok(link)
     }
 
-    /// The endpoint of `r`, being bound if it is not yet. One that failed
-    /// is bound again.
-    fn node(&self, r: NodeId) -> watch::Receiver<BindState> {
-        let mut nodes = lock(&self.nodes);
-        if let Some(node) = nodes.get_mut(&r) {
+    /// The endpoint, being bound if it is not yet. One that failed is bound
+    /// again.
+    fn node(&self) -> watch::Receiver<BindState> {
+        let mut node = lock(&self.node);
+        if let Some(node) = node.as_mut() {
             if !matches!(*node.state.borrow(), BindState::Failed(_)) {
                 node.idle = None;
                 return node.state.clone();
             }
         }
         let (tx, rx) = watch::channel(BindState::Binding);
-        let (config, signer) = (self.config.clone(), self.signer.clone());
+        let config = self.config.0.clone();
         self.rt.spawn(async move {
-            let state = match bind_endpoint(&config, signer, r).await {
+            let state = match RequestorEndpoint::bind(&config).await {
                 Ok(ep) => {
                     log::info!(
-                        "Net: endpoint {} of the ExeUnit links bound as {r}",
-                        ep.endpoint_id().fmt_short()
+                        "Net: endpoint {} of the ExeUnit links bound",
+                        ep.id().fmt_short()
                     );
-                    BindState::Bound(ep)
+                    BindState::Bound(Arc::new(ep))
                 }
                 Err(e) => {
                     log::warn!(
-                        "Net: no endpoint for ExeUnit links as {r}: {e}; its calls go to the providers"
+                        "Net: no endpoint for ExeUnit links: {e}; their calls go to the providers"
                     );
                     BindState::Failed(e)
                 }
@@ -432,35 +418,32 @@ impl Requestor {
             // Keep the sender, so receivers see the final state.
             tx.closed().await;
         });
-        nodes.insert(
-            r,
-            Node {
-                state: rx.clone(),
-                idle: None,
-            },
-        );
+        *node = Some(Node {
+            state: rx.clone(),
+            idle: None,
+        });
         rx
     }
 
-    /// Endpoints whose identity has had no link for [`LINGER`], taken out
-    /// to be closed.
-    fn idle_endpoints(&self, now: Instant) -> Vec<Endpoint> {
-        let mut closing = Vec::new();
-        lock(&self.nodes).retain(|r, node| {
-            if self.links.any_of(*r) {
-                node.idle = None;
-                return true;
-            }
-            let since = *node.idle.get_or_insert(now);
-            if now.duration_since(since) < LINGER {
-                return true;
-            }
-            if let BindState::Bound(ep) = &*node.state.borrow() {
-                closing.push(ep.clone());
-            }
-            false
-        });
-        closing
+    /// The endpoint if it has had no link for [`LINGER`], taken out to be
+    /// closed.
+    fn idle_endpoint(&self, now: Instant) -> Option<Arc<RequestorEndpoint>> {
+        let mut slot = lock(&self.node);
+        let node = slot.as_mut()?;
+        if self.links.len() > 0 {
+            node.idle = None;
+            return None;
+        }
+        let since = *node.idle.get_or_insert(now);
+        if now.duration_since(since) < LINGER {
+            return None;
+        }
+        let node = slot.take()?;
+        let state = node.state.borrow().clone();
+        match state {
+            BindState::Bound(ep) => Some(ep),
+            _ => None,
+        }
     }
 
     async fn local_call<T>(
@@ -475,32 +458,20 @@ impl Requestor {
         rx.await.map_err(|_| "net service stopped".to_string())
     }
 
-    /// The provider's current offer for the link's activity, checked as
-    /// the first one was.
-    async fn current_offer(
-        &self,
-        link: &Link,
-    ) -> Result<(AdmitExeUnitEndpoint, Voucher, VerifiedRecord), String> {
+    /// `ConnectEndpoint` for the link with our `ticket`: the address of the
+    /// ExeUnit's endpoint, checked.
+    async fn offer(&self, link: &Link, ticket: String) -> Result<EndpointAddr, String> {
         let offer = self
-            .local_call(|reply| LocalCall::Offer {
+            .local_call(|reply| LocalCall::Connect {
                 requestor: link.requestor,
                 provider: link.provider,
                 activity_id: link.activity_id.clone(),
+                ticket,
                 reply,
             })
             .await??
             .ok_or("the provider has none")?;
-        let msg = AdmitExeUnitEndpoint {
-            activity_id: link.activity_id.clone(),
-            agreement_id: link.agreement_id.clone(),
-            requestor_id: link.requestor,
-            provider_id: link.provider,
-            voucher: offer.voucher,
-            record: offer.record,
-            versions: offer.versions,
-        };
-        let (voucher, record) = check_offer(&msg, SystemTime::now())?;
-        Ok((msg, voucher, record))
+        check_offer(link, &offer, SystemTime::now())
     }
 
     /// Whether the agreement may still have activities. When the market
@@ -516,59 +487,7 @@ impl Requestor {
     }
 }
 
-/// The endpoint of the links of `r`: only `r` in its record.
-async fn bind_endpoint(config: &Config, signer: GsbSigner, r: NodeId) -> Result<Endpoint, String> {
-    let mut builder = Endpoint::builder(signer, Identities::new(to_p2p(r)))
-        .transport_mode(config.transport)
-        // Never published: an ExeUnit gets it on our connection.
-        .record_ttl(CALLS_RECORD_TTL)
-        .max_connections(MAX_LINKS)
-        .connect_timeout(CONNECT_TIMEOUT)
-        .online_timeout(Duration::from_secs(3));
-    for relay in relay_configs(&config.relays)? {
-        builder = builder.relay_config(relay);
-    }
-    if let Some(pem) = &config.relay_ca_pem {
-        builder = builder.relay_tls(relay_tls(pem)?);
-    }
-    let ep = builder.bind().await.map_err(|e| e.to_string())?;
-    tokio::spawn(serve_nothing(ep.clone()));
-    Ok(ep)
-}
-
-/// Nothing is served here: streams of peers are refused, and connections
-/// they opened are closed. Only the links dial.
-async fn serve_nothing(ep: Endpoint) {
-    let close_incoming = |ep: &Endpoint| {
-        for conn in ep.connections() {
-            if conn.direction() == Direction::Incoming {
-                conn.close();
-            }
-        }
-    };
-    let mut events = ep.subscribe();
-    let refuse = async {
-        while let Some(incoming) = ep.accept().await {
-            drop(incoming);
-        }
-    };
-    let close = async {
-        loop {
-            match events.recv().await {
-                Ok(Event::Connected {
-                    direction: Direction::Incoming,
-                    ..
-                })
-                | Err(RecvError::Lagged(_)) => close_incoming(&ep),
-                Ok(_) => {}
-                Err(RecvError::Closed) => return,
-            }
-        }
-    };
-    futures::join!(refuse, close);
-}
-
-async fn bound(mut state: watch::Receiver<BindState>) -> Result<Endpoint, String> {
+async fn bound(mut state: watch::Receiver<BindState>) -> Result<Arc<RequestorEndpoint>, String> {
     let state = state
         .wait_for(|s| !matches!(s, BindState::Binding))
         .await
@@ -585,8 +504,6 @@ async fn keep_connected(
     requestor: Arc<Requestor>,
     node: watch::Receiver<BindState>,
     link: Arc<Link>,
-    record: VerifiedRecord,
-    refreshed: bool,
 ) {
     let ep = tokio::select! {
         _ = link.stopped() => None,
@@ -594,18 +511,17 @@ async fn keep_connected(
             Ok(ep) => Some(ep),
             Err(e) => {
                 log::debug!(
-                    "Net: ExeUnit of activity {} not dialed, no endpoint as {}: {e}",
-                    link.activity_id,
-                    link.requestor
+                    "Net: ExeUnit of activity {} not dialed, no endpoint: {e}",
+                    link.activity_id
                 );
                 None
             }
         },
     };
     if let Some(ep) = ep {
-        dial(&requestor, &ep, &link, record, refreshed).await;
+        dial(&requestor, &ep, &link).await;
     }
-    link.set_conn(None);
+    link.stop();
     requestor.links.remove_link(&link);
     log::info!(
         "Net: no longer dialing the ExeUnit of activity {}; calls of linked activities so far: {}",
@@ -614,100 +530,93 @@ async fn keep_connected(
     );
 }
 
-/// Keeps a connection to the link's endpoint until the link is stopped:
-/// dials, and after a failure or a close redials after 1, 2, 4 … 60 s.
-/// When the record we have has expired, dials keep failing or the ExeUnit
-/// closed the connection, asks the provider for the current offer, once
-/// per connection; without one, gives up, and the activity's calls go to
-/// the provider. The only place that dials an ExeUnit endpoint.
-async fn dial(
-    requestor: &Arc<Requestor>,
-    ep: &Endpoint,
-    link: &Arc<Link>,
-    record: VerifiedRecord,
-    mut refreshed: bool,
-) {
-    // `E` is in no directory: the dial resolves it from here.
-    ep.record_store().insert(&record);
+/// Keeps a connection to the link's ExeUnit until the link is stopped.
+/// Asks the provider for the endpoint (`ConnectEndpoint`) first, and again
+/// when the ExeUnit closed the connection, dials keep failing, or our
+/// ticket changed since; at most once per lost connection. Without an
+/// endpoint from the provider, gives up, and the activity's calls go to the
+/// provider. Dials, and after a failure or a close redials after 1, 2, 4 …
+/// 60 s. The only place that dials an ExeUnit endpoint.
+async fn dial(requestor: &Arc<Requestor>, ep: &RequestorEndpoint, link: &Arc<Link>) {
     let mut backoff = Duration::from_secs(1);
     let mut failures = 0;
     let mut closed_by_peer = false;
+    // The ExeUnit's address, and our ticket the ExeUnit was given.
+    let mut target: Option<(EndpointAddr, String)> = None;
+    // Whether the provider was asked again since the last connection.
+    let mut asked = false;
     let mut first = true;
     loop {
         if link.is_stopped() {
             return;
         }
-        let expired = ep.record_store().resolve(&link.subject).is_none();
-        if expired || closed_by_peer || failures >= REFRESH_AFTER {
-            if refreshed {
+        let ticket = ep.ticket().await;
+        let moved = target.as_ref().is_some_and(|(_, sent)| *sent != ticket);
+        let again = target.is_some();
+        if !again || closed_by_peer || failures >= REFRESH_AFTER || moved {
+            if again && asked {
                 log::info!(
                     "Net: ExeUnit of activity {} unreachable; its calls go to the provider",
                     link.activity_id
                 );
                 return;
             }
-            refreshed = true;
             log::debug!(
-                "Net: asking the provider for the endpoint of activity {} (expired {expired}, closed {closed_by_peer}, failed dials {failures})",
+                "Net: asking the provider for the endpoint of activity {} (again {again}, closed {closed_by_peer}, failed dials {failures}, our addresses changed {moved})",
                 link.activity_id
             );
             let offer = tokio::select! {
                 _ = link.stopped() => return,
-                offer = requestor.current_offer(link) => offer,
+                offer = requestor.offer(link, ticket.clone()) => offer,
             };
             match offer {
-                Ok((_, _, record))
-                    if record.endpoint_id() == link.endpoint
-                        && record.instance_id() == link.instance =>
-                {
-                    COUNTERS.refreshed();
-                    ep.record_store().insert(&record);
-                    (failures, closed_by_peer) = (0, false);
-                }
-                Ok((msg, voucher, record)) => {
-                    // Another endpoint: a link of its own.
-                    COUNTERS.refreshed();
-                    if let Err(e) = requestor.add_link(&msg, &voucher, record, true) {
-                        log::info!("Net: ExeUnit of activity {}: {e}", link.activity_id);
+                Ok(addr) => {
+                    if again {
+                        COUNTERS.refreshed();
+                        asked = true;
                     }
-                    return;
+                    target = Some((addr, ticket));
+                    (failures, closed_by_peer) = (0, false);
                 }
                 Err(e) => {
                     log::info!(
-                        "Net: no current endpoint of activity {} from the provider: {e}; its calls go to the provider",
+                        "Net: no endpoint of activity {} from the provider: {e}; its calls go to the provider",
                         link.activity_id
                     );
                     return;
                 }
             }
         }
+        let Some((addr, _)) = target.clone() else {
+            return;
+        };
         if !std::mem::take(&mut first) {
             COUNTERS.redial();
         }
         let dialed = tokio::select! {
             _ = link.stopped() => return,
-            dialed = tokio::time::timeout(DIAL_TIMEOUT, ep.connect(link.subject)) => dialed,
+            dialed = tokio::time::timeout(DIAL_TIMEOUT, ep.connect(addr)) => dialed,
         };
         match dialed {
-            Ok(Ok(conn)) if link.is_vouched(&conn) => {
+            Ok(Ok(conn)) => {
                 log::info!(
                     "Net: connected to the ExeUnit of activity {} ({:?} path)",
                     link.activity_id,
-                    conn.path()
+                    path_of(&conn)
                 );
                 link.set_conn(Some(conn.clone()));
-                (failures, refreshed) = (0, false);
+                (failures, asked) = (0, false);
                 let since = Instant::now();
                 tokio::select! {
                     _ = link.stopped() => {
-                        conn.close();
+                        conn.close(codes::CANCELLED, b"link dropped");
                         return;
                     }
                     _ = conn.closed() => {}
                 }
                 link.set_conn(None);
                 closed_by_peer = matches!(
-                    conn.iroh_connection().close_reason(),
+                    conn.close_reason(),
                     Some(ConnectionError::ApplicationClosed(_))
                 );
                 log::info!(
@@ -729,16 +638,6 @@ async fn dial(
                     );
                     return;
                 }
-            }
-            Ok(Ok(conn)) => {
-                // `E` is throwaway: another endpoint or instance with it is
-                // not what the provider vouched for.
-                log::warn!(
-                    "Net: ExeUnit of activity {} answered from an endpoint not vouched for",
-                    link.activity_id
-                );
-                conn.close();
-                failures += 1;
             }
             Ok(Err(e)) => {
                 log::debug!(
@@ -763,7 +662,7 @@ async fn dial(
     }
 }
 
-/// Closes the endpoints of identities without links for [`LINGER`].
+/// Closes the endpoint once it has had no links for [`LINGER`].
 async fn sweep(requestor: Weak<Requestor>) {
     let mut tick = tokio::time::interval(SWEEP_INTERVAL);
     loop {
@@ -771,10 +670,10 @@ async fn sweep(requestor: Weak<Requestor>) {
         let Some(requestor) = requestor.upgrade() else {
             return;
         };
-        for ep in requestor.idle_endpoints(Instant::now()) {
+        if let Some(ep) = requestor.idle_endpoint(Instant::now()) {
             log::info!(
                 "Net: endpoint {} of the ExeUnit links closed, no links for {}s",
-                ep.endpoint_id().fmt_short(),
+                ep.id().fmt_short(),
                 LINGER.as_secs()
             );
             ep.close().await;
@@ -792,17 +691,22 @@ async fn serve_local(mut rx: mpsc::Receiver<LocalCall>) {
 
 async fn answer(call: LocalCall) {
     match call {
-        LocalCall::Offer {
+        LocalCall::Connect {
             requestor,
             provider,
             activity_id,
+            ticket,
             reply,
         } => {
             let ask = net::from(requestor)
                 .to(provider)
                 .service(activity::BUS_ID)
-                .send(GetEndpoint { activity_id });
-            let offer = match tokio::time::timeout(GET_ENDPOINT_TIMEOUT, ask).await {
+                .send(ConnectEndpoint {
+                    activity_id,
+                    ticket,
+                    versions: vec![CALLS_VERSION],
+                });
+            let offer = match tokio::time::timeout(CONNECT_ENDPOINT_TIMEOUT, ask).await {
                 Ok(Ok(Ok(offer))) => Ok(offer),
                 Ok(Ok(Err(e))) => Err(e.to_string()),
                 // An older provider does not know the call.
@@ -829,161 +733,144 @@ async fn answer(call: LocalCall) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::UNIX_EPOCH;
-    use ya_data_channel::golem_p2p::iroh::SecretKey;
-    use ya_data_channel::golem_p2p::record::{sign_record, NodeRecord, RECORD_VERSION};
-    use ya_data_channel::golem_p2p::InMemorySigner;
+    use ya_data_channel::endpoint::encode_ticket;
+    use ya_data_channel::iroh::{SecretKey, TransportAddr};
+    use ya_data_channel::voucher::testing::TestSigner;
+    use ya_data_channel::voucher::Voucher;
 
-    fn unix(t: SystemTime) -> u64 {
-        t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
-    }
-
-    /// The provider `P`, the requestor `R` and an ExeUnit endpoint `E`.
+    /// The provider `P`, the requestor `R` and an ExeUnit endpoint.
     struct Parties {
-        signer: InMemorySigner,
+        signer: TestSigner,
         p: NodeId,
         r: NodeId,
-        e: ya_data_channel::NodeId,
         key: SecretKey,
     }
 
     impl Parties {
         fn new() -> Self {
-            let signer = InMemorySigner::new();
-            let p = super::super::from_p2p(signer.generate());
-            let e = signer.generate();
+            let signer = TestSigner::new();
+            let p = signer.generate();
             Parties {
                 signer,
                 p,
                 r: NodeId::from([2u8; 20]),
-                e,
                 key: SecretKey::generate(),
             }
         }
 
-        fn record(
-            &self,
-            instance_id: [u8; 16],
-            identities: Vec<ya_data_channel::NodeId>,
-        ) -> Vec<u8> {
-            let record = NodeRecord {
-                version: RECORD_VERSION,
-                seq: 1,
-                expires_at: unix(SystemTime::now() + Duration::from_secs(3600)),
-                instance_id,
-                endpoint_id: *self.key.public().as_bytes(),
-                default_id: identities[0],
-                identities,
-                relay_urls: Vec::new(),
-                direct_addrs: vec!["127.0.0.1:1234".parse().unwrap()],
-            };
-            let signed = futures::executor::block_on(sign_record(&record, &self.key, &self.signer));
-            signed.unwrap().to_bytes().to_vec()
+        fn link(&self) -> Arc<Link> {
+            Link::new("activity".into(), "agreement".into(), self.r, self.p)
+        }
+
+        fn ticket(&self, key: &SecretKey) -> String {
+            let addr = EndpointAddr::from_parts(
+                key.public(),
+                [TransportAddr::Ip("127.0.0.1:1234".parse().unwrap())],
+            );
+            encode_ticket(&addr)
         }
 
         fn voucher(&self, edit: impl FnOnce(&mut Voucher)) -> Voucher {
             let mut v = Voucher::exe_unit(
-                to_p2p(self.p),
-                to_p2p(self.r),
+                self.p,
+                self.r,
                 "agreement",
                 "activity",
-                self.e,
                 *self.key.public().as_bytes(),
-                [1; 16],
                 SystemTime::now(),
             );
             edit(&mut v);
             v
         }
 
-        fn signed(&self, v: &Voucher, by: ya_data_channel::NodeId) -> Vec<u8> {
+        fn signed(&self, v: &Voucher, by: NodeId) -> Vec<u8> {
             let payload = v.encode();
-            let digest = Voucher::digest_of(&payload);
-            let sig = self.signer.sign_blocking(by, &digest).unwrap();
-            SignedVoucher::assemble(payload, sig.as_bytes().to_vec())
+            let sig = self.signer.sign(by, &Voucher::digest_of(&payload)).unwrap();
+            SignedVoucher::assemble(payload, sig)
         }
 
-        fn offer(&self) -> AdmitExeUnitEndpoint {
-            AdmitExeUnitEndpoint {
-                activity_id: "activity".into(),
-                agreement_id: "agreement".into(),
-                requestor_id: self.r,
-                provider_id: self.p,
-                voucher: self.signed(&self.voucher(|_| {}), to_p2p(self.p)),
-                record: self.record([1; 16], vec![self.e]),
+        fn offer(&self) -> EndpointOffer {
+            EndpointOffer {
+                voucher: self.signed(&self.voucher(|_| {}), self.p),
+                ticket: self.ticket(&self.key),
                 versions: vec![CALLS_VERSION],
             }
         }
     }
 
     /// The voucher binds the endpoint to the agreement's parties, the
-    /// agreement and the activity; the record must be the vouched one.
+    /// agreement and the activity; the ticket must be of the vouched
+    /// endpoint.
     #[test]
     fn offers_checked() {
         let k = Parties::new();
         let now = SystemTime::now();
-        let (voucher, record) = check_offer(&k.offer(), now).unwrap();
-        assert_eq!(voucher.subject(), k.e);
-        assert_eq!(record.identities(), [k.e]);
+        let addr = check_offer(&k.link(), &k.offer(), now).unwrap();
+        assert_eq!(addr.id, k.key.public());
 
         let other = k.signer.generate();
-        let with_voucher = |edit: fn(&mut Voucher), by: Option<ya_data_channel::NodeId>| {
+        let with_voucher = |edit: fn(&mut Voucher), by: Option<NodeId>| {
             let v = k.voucher(edit);
-            AdmitExeUnitEndpoint {
-                voucher: k.signed(&v, by.unwrap_or(to_p2p(k.p))),
+            EndpointOffer {
+                voucher: k.signed(&v, by.unwrap_or(k.p)),
                 ..k.offer()
             }
+        };
+        let link_of = |edit: fn(&mut (String, String, NodeId, NodeId))| {
+            let mut parts = ("activity".to_string(), "agreement".to_string(), k.r, k.p);
+            edit(&mut parts);
+            Link::new(parts.0, parts.1, parts.2, parts.3)
         };
         let refused = [
             (
                 "no common version",
-                AdmitExeUnitEndpoint {
-                    versions: vec![1],
+                k.link(),
+                EndpointOffer {
+                    versions: vec![2],
                     ..k.offer()
                 },
             ),
             (
                 "not a voucher",
-                AdmitExeUnitEndpoint {
+                k.link(),
+                EndpointOffer {
                     voucher: vec![1, 2, 3],
                     ..k.offer()
                 },
             ),
-            ("signed by another node", with_voucher(|_| {}, Some(other))),
+            (
+                "signed by another node",
+                k.link(),
+                with_voucher(|_| {}, Some(other)),
+            ),
             (
                 "not for an ExeUnit",
+                k.link(),
                 with_voucher(|v| v.role = VoucherRole::RequestorAgent, None),
             ),
             (
                 "of another provider",
-                AdmitExeUnitEndpoint {
-                    provider_id: super::super::from_p2p(other),
-                    ..k.offer()
-                },
+                link_of(|l| l.3 = NodeId::from([4u8; 20])),
+                k.offer(),
             ),
             (
                 "for another requestor",
-                AdmitExeUnitEndpoint {
-                    requestor_id: NodeId::from([3u8; 20]),
-                    ..k.offer()
-                },
+                link_of(|l| l.2 = NodeId::from([3u8; 20])),
+                k.offer(),
             ),
             (
                 "of another agreement",
-                AdmitExeUnitEndpoint {
-                    agreement_id: "other".into(),
-                    ..k.offer()
-                },
+                link_of(|l| l.1 = "other".into()),
+                k.offer(),
             ),
             (
                 "of another activity",
-                AdmitExeUnitEndpoint {
-                    activity_id: "other".into(),
-                    ..k.offer()
-                },
+                link_of(|l| l.0 = "other".into()),
+                k.offer(),
             ),
             (
                 "expired",
+                k.link(),
                 with_voucher(
                     |v| {
                         v.issued_at -= 7200;
@@ -993,58 +880,46 @@ mod tests {
                 ),
             ),
             (
-                "a broken record",
-                AdmitExeUnitEndpoint {
-                    record: {
-                        let mut r = k.offer().record;
-                        r[10] ^= 1;
-                        r
-                    },
+                "not a ticket",
+                k.link(),
+                EndpointOffer {
+                    ticket: "endpoint123".into(),
                     ..k.offer()
                 },
             ),
             (
-                "a record of more identities",
-                AdmitExeUnitEndpoint {
-                    record: k.record([1; 16], vec![k.e, other]),
-                    ..k.offer()
-                },
-            ),
-            (
-                "a record of another instance",
-                AdmitExeUnitEndpoint {
-                    record: k.record([2; 16], vec![k.e]),
+                "a ticket of another endpoint than the voucher's",
+                k.link(),
+                EndpointOffer {
+                    ticket: k.ticket(&SecretKey::generate()),
                     ..k.offer()
                 },
             ),
         ];
-        for (case, msg) in refused {
-            assert!(check_offer(&msg, now).is_err(), "{}", case);
+        for (case, link, offer) in refused {
+            assert!(check_offer(&link, &offer, now).is_err(), "{}", case);
         }
-        // Another endpoint with the vouched identity.
-        let moved = Parties {
-            signer: k.signer.clone(),
-            key: SecretKey::generate(),
-            ..Parties::new()
-        };
-        let msg = AdmitExeUnitEndpoint {
-            record: Parties { e: k.e, ..moved }.record([1; 16], vec![k.e]),
-            ..k.offer()
-        };
-        assert!(check_offer(&msg, now).is_err());
     }
 
-    /// Switched off, or a bad offer: refused before anything is started.
+    /// Switched off, or no common version: refused before anything is
+    /// started.
     #[test]
-    fn nothing_started_for_refused_offers() {
+    fn nothing_started_for_refused_links() {
         let k = Parties::new();
         let config = Config::of(&super::super::config_answer(&Default::default()).unwrap());
-        assert!(admit(Err("off"), &k.offer()).is_err());
-        let bad = AdmitExeUnitEndpoint {
-            activity_id: "other".into(),
-            ..k.offer()
+        let msg = ConnectExeUnitLink {
+            activity_id: "activity".into(),
+            agreement_id: "agreement".into(),
+            requestor_id: k.r,
+            provider_id: k.p,
+            versions: vec![CALLS_VERSION],
         };
-        assert!(admit(Ok(&config), &bad).is_err());
+        assert!(start_link(Err("off"), &msg).is_err());
+        let old = ConnectExeUnitLink {
+            versions: vec![1, 2],
+            ..msg
+        };
+        assert!(start_link(Ok(&config), &old).is_err());
         assert!(lock(&REQUESTOR).is_none());
         assert!(link_for(k.r, k.p, &format!("/net/{}/exeunit/activity/Exec", k.p)).is_none());
     }

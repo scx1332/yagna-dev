@@ -2,23 +2,25 @@
 //! allowlisted calls of an activity straight to its ExeUnit.
 //!
 //! Provider side, `/local/activity/RegisterEndpoint`: before it reports
-//! `Initialized`, an ExeUnit registers its endpoint; the provider identity
-//! vouches for it and keeps the offer. The offer goes into the `Create`
-//! answer only if the `Initialized` report repeats the registration ID;
-//! otherwise it is dropped (the ExeUnit gave up on its endpoint).
+//! `Initialized`, an ExeUnit registers its endpoint's ticket. The `Create`
+//! answer says the ExeUnit has an endpoint only if the `Initialized` report
+//! repeats the registration ID; otherwise the registration is dropped (the
+//! ExeUnit gave up on its endpoint).
 //!
-//! While the endpoint runs, the ExeUnit passes each renewed record
+//! While the endpoint runs, the ExeUnit passes each new ticket
 //! (`/local/activity/UpdateEndpoint`); the provider keeps the latest until
-//! the activity ends, and gives the agreement's requestor a current offer,
-//! with a new voucher, when it asks (`/public/activity/GetActivityEndpoint`).
-//! Nothing here fails an activity: without the endpoint, calls take the
-//! provider's yagna.
+//! the endpoint closes or the activity ends. The agreement's requestor
+//! connects with `/public/activity/ConnectActivityEndpoint`: the ExeUnit
+//! admits the requestor's endpoint and opens its NAT toward it
+//! (`AdmitRequestorEndpoint`), and then the provider identity vouches for
+//! the ExeUnit's endpoint in the answer. Nothing here fails an activity:
+//! without the endpoint, calls take the provider's yagna.
 //!
-//! Requestor side: the offer of a `Create` answer goes to the net
-//! (`AdmitExeUnitEndpoint`), which checks it and keeps a link to the
-//! ExeUnit for the allowlisted calls of the activity; destroying the
-//! activity drops the link (`RevokeExeUnitEndpoint`). Without a link the
-//! calls go through the provider's yagna, as before.
+//! Requestor side: on a `Create` answer that says the ExeUnit has an
+//! endpoint, the net connects the link (`ConnectExeUnitLink`) before the
+//! activity ID goes back, for at most [`EXEUNIT_LINK_CONNECT_BOUND`].
+//! Destroying the activity drops the link (`RevokeExeUnitEndpoint`).
+//! Without a link the calls go through the provider's yagna, as before.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -28,15 +30,19 @@ use ya_client_model::activity::State;
 use ya_client_model::market::agreement::State as AgreementState;
 use ya_client_model::market::{Agreement, Role};
 use ya_client_model::NodeId;
-use ya_core_model::activity::local::{RegisterEndpoint, RegisterEndpointResult, UpdateEndpoint};
-use ya_core_model::activity::{self, DataChannelOffer, GetEndpoint, RpcMessageError};
+use ya_core_model::activity::local::{
+    AdmitRequestorEndpoint, RegisterEndpoint, RegisterEndpointResult, UpdateEndpoint,
+};
+use ya_core_model::activity::{
+    self, ConnectEndpoint, EndpointOffer, ExeUnitEndpoint, RpcMessageError,
+};
 use ya_core_model::net::local::{
-    AdmitExeUnitEndpoint, GetDataChannelConfig, RevokeExeUnitEndpoint,
+    ConnectExeUnitLink, GetDataChannelConfig, RevokeExeUnitEndpoint, EXEUNIT_LINK_CONNECT_BOUND,
 };
 use ya_core_model::{identity, net};
+use ya_data_channel::endpoint::decode_ticket;
 use ya_data_channel::exeunit::CALLS_VERSION;
-use ya_data_channel::golem_p2p::VerifiedRecord;
-use ya_data_channel::voucher::{SignedVoucher, Voucher, VOUCHER_LIFETIME};
+use ya_data_channel::voucher::{SignedVoucher, Voucher};
 use ya_persistence::executor::DbExecutor;
 use ya_service_bus::typed::ServiceBinder;
 use ya_service_bus::{typed as bus, RpcEndpoint};
@@ -46,12 +52,14 @@ use crate::common::{
     RpcMessageResult,
 };
 
-/// Offers kept at once; registrations beyond are refused.
+/// Registrations kept at once; registrations beyond are refused.
 const MAX_OFFERS: usize = 4096;
-/// An offer not taken by then is dropped; the voucher has expired.
-const OFFER_TTL: Duration = VOUCHER_LIFETIME;
+/// A registration not confirmed by `Initialized` by then is dropped.
+const OFFER_TTL: Duration = Duration::from_secs(600);
 /// Each local call while registering; creation does not wait longer.
 const LOCAL_CALL: Duration = Duration::from_secs(2);
+/// The ExeUnit's answer to `AdmitRequestorEndpoint`.
+const ADMIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 static OFFERS: LazyLock<Offers> = LazyLock::new(Offers::default);
 
@@ -60,11 +68,7 @@ pub fn bind_gsb(db: &DbExecutor) {
         .bind(register_endpoint_gsb)
         .bind(update_endpoint_gsb);
     // Public, for the agreement's requestor.
-    ServiceBinder::new(activity::BUS_ID, db, ()).bind(get_endpoint_gsb);
-}
-
-fn to_p2p(id: NodeId) -> ya_data_channel::NodeId {
-    ya_data_channel::NodeId::from_bytes(id.into_array())
+    ServiceBinder::new(activity::BUS_ID, db, ()).bind(connect_endpoint_gsb);
 }
 
 /// `voucher` signed by its principal `p` through the identity service.
@@ -94,28 +98,32 @@ async fn enabled() -> Result<bool, String> {
     }
 }
 
-/// `E`, its endpoint ID and instance: what a voucher for the endpoint
-/// covers. The same in every record of one endpoint.
-type Subject = (ya_data_channel::NodeId, [u8; 32], [u8; 16]);
+/// The iroh endpoint ID of a registered endpoint: what a voucher for it
+/// covers. The same in every ticket of one endpoint.
+type Subject = [u8; 32];
+
+/// A ticket of an endpoint, checked, and its endpoint.
+fn ticket_subject(ticket: &str) -> Result<Subject, String> {
+    let addr = decode_ticket(ticket).map_err(|e| format!("ExeUnit ticket: {e}"))?;
+    Ok(*addr.id.as_bytes())
+}
 
 /// A registered endpoint.
 #[derive(Clone)]
 struct Registered {
     id: String,
-    /// Signed at the registration, for the `Create` answer.
-    voucher: Vec<u8>,
     subject: Subject,
-    /// The latest record; `None` once the endpoint closed.
-    record: Option<VerifiedRecord>,
+    /// The latest ticket; `None` once the endpoint closed.
+    ticket: Option<String>,
 }
 
 enum Slot {
-    /// Being vouched for.
+    /// Being checked.
     Pending,
     Offered(Registered),
-    /// `Initialized` repeated the ID: the `Create` answer takes the offer
-    /// once, and the requestor may ask for a current one until the
-    /// activity ends.
+    /// `Initialized` repeated the ID: the `Create` answer says so once, and
+    /// the requestor may connect until the endpoint closes or the activity
+    /// ends.
     Confirmed {
         endpoint: Registered,
         taken: bool,
@@ -131,19 +139,16 @@ struct Entry {
 
 impl Entry {
     /// Whether the entry is still of use, for the bound of [`Offers`].
-    fn live(&self, now: Instant, wall: SystemTime) -> bool {
+    fn live(&self, now: Instant) -> bool {
         match &self.slot {
             Slot::Pending | Slot::Offered(_) => now.duration_since(self.since) < OFFER_TTL,
-            Slot::Confirmed { endpoint, .. } => endpoint
-                .record
-                .as_ref()
-                .is_some_and(|r| !r.is_expired_at(wall)),
+            Slot::Confirmed { endpoint, .. } => endpoint.ticket.is_some(),
             Slot::Spent => false,
         }
     }
 }
 
-/// The provider's offers, by activity.
+/// The provider's registered endpoints, by activity.
 #[derive(Default)]
 pub(crate) struct Offers(Mutex<HashMap<String, Entry>>);
 
@@ -159,8 +164,7 @@ impl Offers {
             return false;
         }
         if map.len() >= MAX_OFFERS {
-            let wall = SystemTime::now();
-            map.retain(|_, e| e.live(now, wall));
+            map.retain(|_, e| e.live(now));
             if map.len() >= MAX_OFFERS {
                 return false;
             }
@@ -215,25 +219,16 @@ impl Offers {
         }
     }
 
-    /// The confirmed offer for the `Create` answer, once, with the latest
-    /// record. Any other entry is dropped.
-    pub(crate) fn take(&self, activity_id: &str, now: Instant) -> Option<DataChannelOffer> {
+    /// For the `Create` answer, once: the ExeUnit's endpoint, if it was
+    /// confirmed and is open. Any other entry is dropped.
+    pub(crate) fn take(&self, activity_id: &str) -> Option<ExeUnitEndpoint> {
         let mut map = self.lock();
         let e = map.get_mut(activity_id)?;
-        let since = e.since;
         if let Slot::Confirmed { endpoint, taken } = &mut e.slot {
-            if std::mem::replace(taken, true) {
+            if std::mem::replace(taken, true) || endpoint.ticket.is_none() {
                 return None;
             }
-            // Past it, the voucher has expired; the requestor may still ask
-            // for a current offer.
-            if now.duration_since(since) >= OFFER_TTL {
-                return None;
-            }
-            let record = endpoint.record.as_ref()?;
-            return Some(DataChannelOffer {
-                voucher: endpoint.voucher.clone(),
-                record: record.to_bytes().to_vec(),
+            return Some(ExeUnitEndpoint {
                 versions: vec![CALLS_VERSION],
             });
         }
@@ -246,64 +241,57 @@ impl Offers {
         self.lock().remove(activity_id);
     }
 
-    /// A renewed record of the registered endpoint, already verified, or
-    /// `None` if the endpoint closed. An older record than the one kept is
-    /// ignored.
+    /// A new ticket of the registered endpoint, or `None` if the endpoint
+    /// closed. A ticket of another endpoint is refused, and none is taken
+    /// once the endpoint closed.
     fn update(
         &self,
         activity_id: &str,
-        registration_id: &str,
-        record: Option<VerifiedRecord>,
+        registration_id: Option<&str>,
+        ticket: Option<String>,
     ) -> Result<(), String> {
+        // Checked before the lock is taken.
+        let subject = ticket.as_deref().map(ticket_subject).transpose()?;
         let mut map = self.lock();
         let endpoint = match map.get_mut(activity_id).map(|e| &mut e.slot) {
             Some(Slot::Offered(endpoint)) | Some(Slot::Confirmed { endpoint, .. })
-                if endpoint.id == registration_id =>
+                if registration_id.is_none_or(|id| endpoint.id == id) =>
             {
                 endpoint
             }
             _ => return Err("no such registration".into()),
         };
-        let Some(record) = record else {
-            endpoint.record = None;
-            return Ok(());
-        };
-        if record_subject(&record)? != endpoint.subject {
-            return Err("the record of another endpoint".into());
+        if subject.is_some_and(|s| s != endpoint.subject) {
+            return Err("the ticket of another endpoint".into());
         }
-        match &endpoint.record {
-            None => Err("the endpoint closed".into()),
-            Some(current) if record.seq() <= current.seq() => Ok(()),
-            Some(_) => {
-                endpoint.record = Some(record);
-                Ok(())
-            }
+        if endpoint.ticket.is_none() && ticket.is_some() {
+            return Err("the endpoint closed".into());
         }
+        endpoint.ticket = ticket;
+        Ok(())
     }
 
-    /// The confirmed endpoint and its latest record, unless it closed or
-    /// the record expired.
-    fn current(&self, activity_id: &str, wall: SystemTime) -> Option<(Subject, VerifiedRecord)> {
+    /// The confirmed endpoint and its latest ticket, unless it closed.
+    fn current(&self, activity_id: &str) -> Option<(Subject, String)> {
         match self.lock().get(activity_id).map(|e| &e.slot) {
             Some(Slot::Confirmed { endpoint, .. }) => endpoint
-                .record
-                .as_ref()
-                .filter(|r| !r.is_expired_at(wall))
-                .map(|r| (endpoint.subject, r.clone())),
+                .ticket
+                .clone()
+                .map(|ticket| (endpoint.subject, ticket)),
             _ => None,
         }
     }
 }
 
 /// Provider: the state an ExeUnit reports, before it is stored (so that
-/// `Create`, which waits for `Initialized`, finds the offer confirmed).
+/// `Create`, which waits for `Initialized`, finds the endpoint confirmed).
 pub(crate) fn on_state(activity_id: &str, state: State, registration: Option<&str>) {
     OFFERS.on_state(activity_id, state, registration)
 }
 
 /// Provider: the endpoint for the `Create` answer, if one was confirmed.
-pub(crate) fn take_offer(activity_id: &str) -> Option<DataChannelOffer> {
-    OFFERS.take(activity_id, Instant::now())
+pub(crate) fn take_offer(activity_id: &str) -> Option<ExeUnitEndpoint> {
+    OFFERS.take(activity_id)
 }
 
 /// Provider: `Create` failed.
@@ -328,22 +316,6 @@ fn refusal(versions: &[u16], state: State) -> Result<(), String> {
     Ok(())
 }
 
-/// `E`, its endpoint ID and instance, from the ExeUnit's record, which must
-/// list `E` alone.
-fn record_subject(record: &VerifiedRecord) -> Result<Subject, String> {
-    match record.identities() {
-        [e] => Ok((*e, *record.endpoint_id().as_bytes(), record.instance_id())),
-        ids => Err(format!(
-            "ExeUnit record lists {} identities, not one",
-            ids.len()
-        )),
-    }
-}
-
-fn verify_record(record: &[u8]) -> Result<VerifiedRecord, String> {
-    VerifiedRecord::verify(record).map_err(|e| format!("ExeUnit record: {e}"))
-}
-
 /// The voucher of the provider `P` of `agreement` for the ExeUnit's
 /// endpoint.
 fn endpoint_voucher(
@@ -355,15 +327,12 @@ fn endpoint_voucher(
     if agreement.state != AgreementState::Approved {
         return Err("agreement not approved".into());
     }
-    let (e, endpoint, instance) = subject;
     Ok(Voucher::exe_unit(
-        to_p2p(*agreement.provider_id()),
-        to_p2p(*agreement.requestor_id()),
+        *agreement.provider_id(),
+        *agreement.requestor_id(),
         &agreement.agreement_id,
         activity_id,
-        e,
-        endpoint,
-        instance,
+        subject,
         now,
     ))
 }
@@ -414,21 +383,17 @@ async fn register_endpoint(
     if !offers.reserve(&msg.activity_id, Instant::now()) {
         return Ok(unavailable("endpoint already registered"));
     }
-    match vouch(db, &msg).await {
-        Ok((voucher, subject, record)) => {
+    match ticket_subject(&msg.ticket) {
+        Ok(subject) => {
             let id = registration_id();
             let endpoint = Registered {
                 id: id.clone(),
-                voucher,
                 subject,
-                record: Some(record),
+                ticket: Some(msg.ticket),
             };
             offers.offer(&msg.activity_id, endpoint);
             Ok(RegisterEndpointResult::Registered {
                 registration_id: id,
-                // Not yet: the ExeUnit then opens no NAT toward the
-                // requestor; a direct dial may still work.
-                requestor_record: Vec::new(),
             })
         }
         Err(reason) => {
@@ -438,39 +403,22 @@ async fn register_endpoint(
     }
 }
 
-/// The signed voucher, and what it covers.
-async fn vouch(
-    db: &DbExecutor,
-    msg: &RegisterEndpoint,
-) -> Result<(Vec<u8>, Subject, VerifiedRecord), String> {
-    let agreement_id = get_agreement_id(db, &msg.activity_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let agreement = get_agreement(&agreement_id, Role::Provider)
-        .await
-        .map_err(|e| e.to_string())?;
-    let record = verify_record(&msg.record)?;
-    let subject = record_subject(&record)?;
-    let voucher = endpoint_voucher(&agreement, &msg.activity_id, subject, SystemTime::now())?;
-    let voucher = sign_voucher(&voucher, *agreement.provider_id()).await?;
-    Ok((voucher, subject, record))
-}
-
-/// Called by the ExeUnit for each renewed record of its endpoint, and when
-/// it closes. Authorized by the registration ID.
+/// Called by the ExeUnit for each new ticket of its endpoint, and when it
+/// closes. Authorized by the registration ID.
 async fn update_endpoint_gsb(
     _db: DbExecutor,
     _caller: String,
     msg: UpdateEndpoint,
 ) -> RpcMessageResult<UpdateEndpoint> {
     let activity_id = &msg.activity_id;
-    match update_endpoint(&OFFERS, &msg) {
-        Ok(()) if msg.record.is_none() => {
+    let closed = msg.ticket.is_none();
+    match OFFERS.update(activity_id, Some(&msg.registration_id), msg.ticket) {
+        Ok(()) if closed => {
             log::debug!("ExeUnit endpoint of activity {activity_id} closed");
             Ok(())
         }
         Ok(()) => {
-            log::debug!("ExeUnit endpoint of activity {activity_id}: record renewed");
+            log::debug!("ExeUnit endpoint of activity {activity_id}: new ticket");
             Ok(())
         }
         Err(e) => {
@@ -480,91 +428,119 @@ async fn update_endpoint_gsb(
     }
 }
 
-fn update_endpoint(offers: &Offers, msg: &UpdateEndpoint) -> Result<(), String> {
-    // Verified before the lock is taken: a signature check per identity.
-    let record = msg.record.as_deref().map(verify_record).transpose()?;
-    offers.update(&msg.activity_id, &msg.registration_id, record)
-}
-
-/// The requestor's call: the current offer of the activity's endpoint,
-/// with a new voucher. Authorized like `GetState`.
-async fn get_endpoint_gsb(
+/// The requestor's call: the ExeUnit admits the requestor's endpoint, and
+/// the answer is the ExeUnit's endpoint with a new voucher. Authorized like
+/// `GetState`.
+async fn connect_endpoint_gsb(
     db: DbExecutor,
     caller: String,
-    msg: GetEndpoint,
-) -> RpcMessageResult<GetEndpoint> {
-    get_endpoint(&db, &OFFERS, caller, msg).await
+    msg: ConnectEndpoint,
+) -> RpcMessageResult<ConnectEndpoint> {
+    let activity_id = msg.activity_id.clone();
+    let offer = connect_endpoint(&db, &OFFERS, caller, msg).await;
+    match &offer {
+        Ok(Some(_)) => {
+            log::debug!("ExeUnit endpoint of activity {activity_id}: requestor admitted")
+        }
+        Ok(None) => log::debug!("ExeUnit endpoint of activity {activity_id}: none to connect to"),
+        Err(e) => log::debug!("ExeUnit endpoint of activity {activity_id}: connect: {e}"),
+    }
+    offer
 }
 
-async fn get_endpoint(
+async fn connect_endpoint(
     db: &DbExecutor,
     offers: &Offers,
     caller: String,
-    msg: GetEndpoint,
-) -> RpcMessageResult<GetEndpoint> {
-    authorize_activity_initiator(db, caller, &msg.activity_id, Role::Provider).await?;
-    current_offer(db, offers, &msg.activity_id, SystemTime::now()).await
-}
-
-async fn current_offer(
-    db: &DbExecutor,
-    offers: &Offers,
-    activity_id: &str,
-    now: SystemTime,
-) -> Result<Option<DataChannelOffer>, RpcMessageError> {
-    let Some((subject, record)) = offers.current(activity_id, now) else {
+    msg: ConnectEndpoint,
+) -> RpcMessageResult<ConnectEndpoint> {
+    let activity_id = &msg.activity_id;
+    authorize_activity_initiator(db, caller, activity_id, Role::Provider).await?;
+    if !msg.versions.contains(&CALLS_VERSION) {
+        return Ok(None);
+    }
+    decode_ticket(&msg.ticket)
+        .map_err(|e| RpcMessageError::BadRequest(format!("requestor ticket: {e}")))?;
+    let Some((subject, _)) = offers.current(activity_id) else {
         return Ok(None);
     };
     let agreement_id = get_agreement_id(db, activity_id).await?;
     let agreement = get_agreement(&agreement_id, Role::Provider).await?;
-    let voucher = match endpoint_voucher(&agreement, activity_id, subject, now) {
-        Ok(voucher) => voucher,
-        Err(e) => {
-            log::debug!("ExeUnit endpoint of activity {activity_id} not offered: {e}");
+    if let Err(e) = endpoint_voucher(&agreement, activity_id, subject, SystemTime::now()) {
+        log::debug!("ExeUnit endpoint of activity {activity_id} not offered: {e}");
+        return Ok(None);
+    }
+
+    let admit =
+        bus::service(activity::exeunit::local_bus_id(activity_id)).send(AdmitRequestorEndpoint {
+            activity_id: activity_id.clone(),
+            ticket: msg.ticket,
+        });
+    let ticket = match tokio::time::timeout(ADMIT_TIMEOUT, admit).await {
+        Ok(Ok(Ok(ticket))) => ticket,
+        Ok(Ok(Err(e))) => {
+            log::debug!("ExeUnit endpoint of activity {activity_id} not admitting: {e}");
+            let _ = offers.update(activity_id, None, None);
             return Ok(None);
         }
+        // The ExeUnit is gone.
+        Ok(Err(e)) => {
+            log::debug!("ExeUnit endpoint of activity {activity_id}: no ExeUnit: {e}");
+            let _ = offers.update(activity_id, None, None);
+            return Ok(None);
+        }
+        Err(_) => return Err(RpcMessageError::Timeout),
     };
+    offers
+        .update(activity_id, None, Some(ticket.clone()))
+        .map_err(|e| RpcMessageError::Service(format!("ExeUnit answer: {e}")))?;
+
+    let voucher = endpoint_voucher(&agreement, activity_id, subject, SystemTime::now())
+        .map_err(RpcMessageError::Service)?;
     let voucher = sign_voucher(&voucher, *agreement.provider_id())
         .await
         .map_err(RpcMessageError::Service)?;
-    Ok(Some(DataChannelOffer {
+    Ok(Some(EndpointOffer {
         voucher,
-        record: record.to_bytes().to_vec(),
+        ticket,
         versions: vec![CALLS_VERSION],
     }))
 }
 
-/// Requestor: the provider created the activity. An answer with an
-/// ExeUnit endpoint (a provider with the feature on) admits it; a bare
+/// Requestor: the provider created the activity. An answer that says the
+/// ExeUnit has an endpoint (a provider with the feature on) has the net
+/// connect the link, for at most [`EXEUNIT_LINK_CONNECT_BOUND`]; a bare
 /// activity ID (an older provider, or the feature off) changes nothing.
 pub(crate) async fn on_created(agreement: &Agreement, created: &activity::CreateResponseCompat) {
-    if let Some(offer) = created.endpoint() {
-        admit(agreement, created.activity_id(), offer).await;
+    if let Some(endpoint) = created.endpoint() {
+        connect(agreement, created.activity_id(), endpoint).await;
     }
 }
 
-/// Requestor: hands the ExeUnit endpoint of a `Create` answer to the net,
-/// which checks the offer against the agreement and dials the endpoint.
-/// Logs and gives up on any failure: the calls then go to the provider.
-async fn admit(agreement: &Agreement, activity_id: &str, offer: &DataChannelOffer) {
-    let admit = bus::service(net::local::BUS_ID).send(AdmitExeUnitEndpoint {
+/// Requestor: has the net connect the link to the ExeUnit, and waits until
+/// it is connected or the bound has passed. Logs any failure: the calls
+/// then go to the provider, until the link comes up.
+async fn connect(agreement: &Agreement, activity_id: &str, endpoint: &ExeUnitEndpoint) {
+    let connect = bus::service(net::local::BUS_ID).send(ConnectExeUnitLink {
         activity_id: activity_id.to_string(),
         agreement_id: agreement.agreement_id.clone(),
         requestor_id: *agreement.requestor_id(),
         provider_id: *agreement.provider_id(),
-        voucher: offer.voucher.clone(),
-        record: offer.record.clone(),
-        versions: offer.versions.clone(),
+        versions: endpoint.versions.clone(),
     });
-    let admitted = match tokio::time::timeout(LOCAL_CALL, admit).await {
-        Ok(Ok(Ok(()))) => Ok(()),
+    let connected = match tokio::time::timeout(EXEUNIT_LINK_CONNECT_BOUND, connect).await {
+        Ok(Ok(Ok(connected))) => Ok(connected),
         Ok(Ok(Err(e))) => Err(e.to_string()),
         // Another net backend.
         Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("net did not answer".into()),
+        Err(_) => Ok(false),
     };
-    match admitted {
-        Ok(()) => log::info!("ExeUnit endpoint of activity {activity_id} admitted"),
+    match connected {
+        Ok(true) => log::info!("ExeUnit link of activity {activity_id} connected"),
+        Ok(false) => log::info!(
+            "ExeUnit link of activity {activity_id} not connected within {} s; calls go to the provider until it is",
+            EXEUNIT_LINK_CONNECT_BOUND.as_secs()
+        ),
         Err(e) => log::info!(
             "ExeUnit endpoint of activity {activity_id} not used: {e}; calls go to the provider"
         ),
@@ -601,9 +577,10 @@ mod tests {
     use std::sync::Arc;
     use std::time::UNIX_EPOCH;
     use ya_core_model::market;
-    use ya_data_channel::golem_p2p::iroh::SecretKey;
-    use ya_data_channel::golem_p2p::record::{sign_record, NodeRecord, RECORD_VERSION};
-    use ya_data_channel::golem_p2p::{Endpoint, Identities, InMemorySigner, TransportMode};
+    use ya_data_channel::endpoint::encode_ticket;
+    use ya_data_channel::iroh::{EndpointAddr, SecretKey, TransportAddr};
+    use ya_data_channel::voucher::testing::TestSigner;
+    use ya_data_channel::voucher::VOUCHER_LIFETIME;
 
     use crate::common::set_persisted_state;
     use crate::dao::ActivityDao;
@@ -613,71 +590,27 @@ mod tests {
         t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
     }
 
-    /// An ExeUnit endpoint `E` whose records are signed here, with any
-    /// sequence number and lifetime.
-    struct ExeUnitKeys {
-        signer: InMemorySigner,
-        key: SecretKey,
-        e: ya_data_channel::NodeId,
+    /// A ticket of the endpoint of `key` at `port` on a documentation
+    /// address.
+    fn ticket(key: &SecretKey, port: u16) -> String {
+        encode_ticket(&EndpointAddr::from_parts(
+            key.public(),
+            [TransportAddr::Ip(([192, 0, 2, 1], port).into())],
+        ))
     }
 
-    impl ExeUnitKeys {
-        fn new() -> Self {
-            let signer = InMemorySigner::new();
-            let e = signer.generate();
-            ExeUnitKeys {
-                signer,
-                key: SecretKey::generate(),
-                e,
-            }
-        }
-
-        fn record(&self, seq: u64, expires_at: SystemTime) -> VerifiedRecord {
-            self.record_of(seq, expires_at, [1; 16], vec![self.e])
-        }
-
-        fn record_of(
-            &self,
-            seq: u64,
-            expires_at: SystemTime,
-            instance_id: [u8; 16],
-            identities: Vec<ya_data_channel::NodeId>,
-        ) -> VerifiedRecord {
-            let record = NodeRecord {
-                version: RECORD_VERSION,
-                seq,
-                expires_at: unix(expires_at),
-                instance_id,
-                endpoint_id: *self.key.public().as_bytes(),
-                default_id: identities[0],
-                identities,
-                relay_urls: Vec::new(),
-                direct_addrs: vec!["127.0.0.1:1234".parse().unwrap()],
-            };
-            futures::executor::block_on(sign_record(&record, &self.key, &self.signer)).unwrap()
-        }
-    }
-
-    fn hour() -> SystemTime {
-        SystemTime::now() + Duration::from_secs(3600)
-    }
-
-    fn registered(keys: &ExeUnitKeys, id: &str, voucher: u8) -> Registered {
-        let record = keys.record(1, hour());
+    fn registered(key: &SecretKey, id: &str) -> Registered {
         Registered {
             id: id.into(),
-            voucher: vec![voucher],
-            subject: record_subject(&record).unwrap(),
-            record: Some(record),
+            subject: *key.public().as_bytes(),
+            ticket: Some(ticket(key, 1)),
         }
     }
 
-    fn offer_of(endpoint: &Registered) -> DataChannelOffer {
-        DataChannelOffer {
-            voucher: endpoint.voucher.clone(),
-            record: endpoint.record.as_ref().unwrap().to_bytes().to_vec(),
+    fn flag() -> Option<ExeUnitEndpoint> {
+        Some(ExeUnitEndpoint {
             versions: vec![CALLS_VERSION],
-        }
+        })
     }
 
     #[test]
@@ -700,86 +633,84 @@ mod tests {
 
     #[test]
     fn offer_confirmed_by_its_registration() {
-        let keys = ExeUnitKeys::new();
+        let key = SecretKey::generate();
         let o = Offers::default();
         let now = Instant::now();
         assert!(o.reserve("a", now));
-        // Once per activity, also while the first is vouched for.
+        // Once per activity, also while the first is checked.
         assert!(!o.reserve("a", now));
-        let endpoint = registered(&keys, "id1", 1);
-        let expected = offer_of(&endpoint);
-        o.offer("a", endpoint);
+        o.offer("a", registered(&key, "id1"));
         // Not before `Initialized`.
         o.on_state("a", State::New, None);
-        assert!(o.current("a", SystemTime::now()).is_none());
+        assert!(o.current("a").is_none());
         o.on_state("a", State::Initialized, Some("id1"));
-        assert_eq!(o.take("a", now), Some(expected.clone()));
+        assert_eq!(o.take("a"), flag());
         // Taken once; no second registration after that either, as the
         // activity is no longer `New`.
-        assert_eq!(o.take("a", now), None);
+        assert_eq!(o.take("a"), None);
         assert!(!o.reserve("a", now));
         // Kept for the requestor until the activity ends.
-        let (_, record) = o.current("a", SystemTime::now()).unwrap();
-        assert_eq!(record.to_bytes(), &expected.record[..]);
+        let (subject, current) = o.current("a").unwrap();
+        assert_eq!(subject, *key.public().as_bytes());
+        assert_eq!(current, ticket(&key, 1));
         o.on_state("a", State::Ready, None);
-        assert!(o.current("a", SystemTime::now()).is_some());
+        assert!(o.current("a").is_some());
         o.on_state("a", State::Terminated, None);
-        assert!(o.current("a", SystemTime::now()).is_none());
+        assert!(o.current("a").is_none());
     }
 
     #[test]
     fn offer_dropped_without_its_registration() {
-        let keys = ExeUnitKeys::new();
+        let key = SecretKey::generate();
         let now = Instant::now();
         for registration in [None, Some("other")] {
             let o = Offers::default();
             assert!(o.reserve("a", now));
-            o.offer("a", registered(&keys, "id1", 1));
+            o.offer("a", registered(&key, "id1"));
             o.on_state("a", State::Initialized, registration);
             // A later report with the ID does not bring it back.
             o.on_state("a", State::Initialized, Some("id1"));
-            assert_eq!(o.take("a", now), None);
-            assert!(o.current("a", SystemTime::now()).is_none());
+            assert_eq!(o.take("a"), None);
+            assert!(o.current("a").is_none());
         }
-        // Still being vouched for when `Initialized` came.
+        // Still being checked when `Initialized` came.
         let o = Offers::default();
         assert!(o.reserve("a", now));
         o.on_state("a", State::Initialized, Some("id1"));
-        o.offer("a", registered(&keys, "id1", 1));
-        assert_eq!(o.take("a", now), None);
+        o.offer("a", registered(&key, "id1"));
+        assert_eq!(o.take("a"), None);
         // Refused: no second try.
         let o = Offers::default();
         assert!(o.reserve("a", now));
         o.spend("a");
         assert!(!o.reserve("a", now));
-        assert_eq!(o.take("a", now), None);
+        assert_eq!(o.take("a"), None);
         // Terminated before `Create` answered.
         let o = Offers::default();
         assert!(o.reserve("a", now));
-        o.offer("a", registered(&keys, "id1", 1));
+        o.offer("a", registered(&key, "id1"));
         o.on_state("a", State::Terminated, None);
-        assert_eq!(o.take("a", now), None);
+        assert_eq!(o.take("a"), None);
         // `Create` failed.
         let o = Offers::default();
         assert!(o.reserve("a", now));
-        o.offer("a", registered(&keys, "id1", 1));
+        o.offer("a", registered(&key, "id1"));
         o.on_state("a", State::Initialized, Some("id1"));
         o.forget("a");
-        assert_eq!(o.take("a", now), None);
-        assert!(o.current("a", SystemTime::now()).is_none());
-        // Too old: the voucher has expired. The requestor may still ask
-        // for a current offer.
+        assert_eq!(o.take("a"), None);
+        assert!(o.current("a").is_none());
+        // Closed before `Create` answered: the answer says nothing.
         let o = Offers::default();
         assert!(o.reserve("a", now));
-        o.offer("a", registered(&keys, "id1", 1));
+        o.offer("a", registered(&key, "id1"));
         o.on_state("a", State::Initialized, Some("id1"));
-        assert_eq!(o.take("a", now + OFFER_TTL), None);
-        assert!(o.current("a", SystemTime::now()).is_some());
+        o.update("a", Some("id1"), None).unwrap();
+        assert_eq!(o.take("a"), None);
     }
 
     #[test]
     fn offers_are_bounded() {
-        let keys = ExeUnitKeys::new();
+        let key = SecretKey::generate();
         let o = Offers::default();
         let now = Instant::now();
         for i in 0..MAX_OFFERS {
@@ -789,113 +720,84 @@ mod tests {
         // Old entries make room.
         assert!(o.reserve("x", now + OFFER_TTL));
 
-        // Confirmed endpoints stay while their record is valid.
+        // Confirmed endpoints stay while they are open.
         let o = Offers::default();
-        let endpoint = registered(&keys, "id1", 1);
         for i in 0..MAX_OFFERS {
             let a = i.to_string();
             assert!(o.reserve(&a, now));
-            o.offer(&a, endpoint.clone());
+            o.offer(&a, registered(&key, "id1"));
             o.on_state(&a, State::Initialized, Some("id1"));
         }
         assert!(!o.reserve("x", now + OFFER_TTL));
         // A closed one makes room.
-        let closed = UpdateEndpoint {
-            activity_id: "7".into(),
-            registration_id: "id1".into(),
-            record: None,
-        };
-        update_endpoint(&o, &closed).unwrap();
+        o.update("7", Some("id1"), None).unwrap();
         assert!(o.reserve("x", now + OFFER_TTL));
     }
 
-    /// The ExeUnit's renewed records: the provider keeps the latest of its
-    /// own endpoint, until it closed or the record expired.
+    /// The ExeUnit's new tickets: the provider keeps the latest of its own
+    /// endpoint, until it closed.
     #[test]
-    fn renewed_records() {
-        let keys = ExeUnitKeys::new();
+    fn tickets_of_the_endpoint() {
+        let key = SecretKey::generate();
         let o = Offers::default();
-        let now = Instant::now();
-        assert!(o.reserve("a", now));
-        o.offer("a", registered(&keys, "id1", 1));
-        let update = |registration: &str, record: Option<&VerifiedRecord>| {
-            update_endpoint(
-                &o,
-                &UpdateEndpoint {
-                    activity_id: "a".into(),
-                    registration_id: registration.into(),
-                    record: record.map(|r| r.to_bytes().to_vec()),
-                },
-            )
-        };
-        let renewed = keys.record(2, hour() + Duration::from_secs(1200));
+        assert!(o.reserve("a", Instant::now()));
+        o.offer("a", registered(&key, "id1"));
+        let update =
+            |registration: &str, ticket: Option<String>| o.update("a", Some(registration), ticket);
         // Also before `Initialized`.
-        update("id1", Some(&renewed)).unwrap();
+        update("id1", Some(ticket(&key, 2))).unwrap();
         o.on_state("a", State::Initialized, Some("id1"));
-        let (_, record) = o.current("a", SystemTime::now()).unwrap();
-        assert_eq!(record.seq(), 2);
-        assert_eq!(o.take("a", now).unwrap().record, renewed.to_bytes());
+        assert_eq!(o.current("a").unwrap().1, ticket(&key, 2));
+        assert_eq!(o.take("a"), flag());
 
-        // Another registration, another endpoint, a record of more than
-        // one identity, another instance, a broken record: refused.
-        assert!(update("id2", Some(&keys.record(3, hour()))).is_err());
-        assert!(update("id1", Some(&ExeUnitKeys::new().record(3, hour()))).is_err());
-        let other = keys.signer.generate();
-        let two = keys.record_of(3, hour(), [1; 16], vec![keys.e, other]);
-        assert!(update("id1", Some(&two)).is_err());
-        let restarted = keys.record_of(3, hour(), [2; 16], vec![keys.e]);
-        assert!(update("id1", Some(&restarted)).is_err());
-        let mut broken = keys.record(3, hour()).to_bytes().to_vec();
-        broken[10] ^= 1;
-        assert!(update_endpoint(
-            &o,
-            &UpdateEndpoint {
-                activity_id: "a".into(),
-                registration_id: "id1".into(),
-                record: Some(broken),
-            }
-        )
-        .is_err());
-        assert!(update_endpoint(
-            &o,
-            &UpdateEndpoint {
-                activity_id: "b".into(),
-                registration_id: "id1".into(),
-                record: None,
-            }
-        )
-        .is_err());
-        // An older record than the one kept is ignored.
-        update("id1", Some(&keys.record(1, hour()))).unwrap();
-        assert_eq!(o.current("a", SystemTime::now()).unwrap().1.seq(), 2);
-
-        // Not served once expired (golem-p2p allows for clock skew).
-        let short = keys.record(4, SystemTime::now() + Duration::from_secs(10));
-        update("id1", Some(&short)).unwrap();
-        assert_eq!(o.current("a", SystemTime::now()).unwrap().1.seq(), 4);
+        // Another registration, another endpoint, a broken ticket, another
+        // activity: refused.
+        assert!(update("id2", Some(ticket(&key, 3))).is_err());
+        assert!(update("id1", Some(ticket(&SecretKey::generate(), 3))).is_err());
+        let mut broken = ticket(&key, 3);
+        broken.truncate(broken.len() - 3);
+        assert!(update("id1", Some(broken)).is_err());
+        assert!(o.update("b", Some("id1"), None).is_err());
+        assert_eq!(o.current("a").unwrap().1, ticket(&key, 2));
+        // Without the registration ID: the ExeUnit's answer to an
+        // admission, of the same endpoint only.
+        o.update("a", None, Some(ticket(&key, 4))).unwrap();
         assert!(o
-            .current("a", SystemTime::now() + Duration::from_secs(400))
-            .is_none());
+            .update("a", None, Some(ticket(&SecretKey::generate(), 4)))
+            .is_err());
+        assert_eq!(o.current("a").unwrap().1, ticket(&key, 4));
 
-        // Closed: nothing to serve, and no record brings it back.
+        // Closed: nothing to serve, and no ticket brings it back.
         update("id1", None).unwrap();
-        assert!(o.current("a", SystemTime::now()).is_none());
-        assert!(update("id1", Some(&keys.record(5, hour()))).is_err());
+        assert!(o.current("a").is_none());
+        assert!(update("id1", Some(ticket(&key, 5))).is_err());
     }
 
-    /// The handler's refusals before it vouches: switch off, unknown
-    /// activity, no common version, a second registration, not `New`.
+    /// Nothing goes to a router: a call to an address without a handler
+    /// fails at once.
+    fn no_router() {
+        std::env::set_var("GSB_URL", "unix:/nonexistent/exeunit-endpoint-test.sock");
+    }
+
+    async fn db() -> DbExecutor {
+        let db =
+            DbExecutor::in_memory(&format!("exeunit-endpoint-{}", uuid::Uuid::new_v4())).unwrap();
+        db.apply_migration(crate::db::migrations::MIGRATIONS)
+            .unwrap();
+        db
+    }
+
+    /// The handler's refusals: switch off, unknown activity, no common
+    /// version, a second registration, not `New`, a ticket that is none.
     #[actix_rt::test]
     async fn register_endpoint_refusals() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use ya_core_model::net::local::DataChannelConfig;
 
         let _bus = BUS_TESTS.lock().await;
+        no_router();
 
-        let db =
-            DbExecutor::in_memory(&format!("exeunit-endpoint-{}", uuid::Uuid::new_v4())).unwrap();
-        db.apply_migration(crate::db::migrations::MIGRATIONS)
-            .unwrap();
+        let db = db().await;
         let on = Arc::new(AtomicBool::new(false));
         let switch = on.clone();
         let _ = bus::bind(net::local::BUS_ID, move |_: GetDataChannelConfig| {
@@ -907,17 +809,19 @@ mod tests {
                     transport: "auto".into(),
                     versions: vec![CALLS_VERSION],
                     exeunit_endpoint,
+                    addresses: "public".into(),
                 })
             }
         });
         let offers = Offers::default();
-        let register = |activity_id: &str, versions: Vec<u16>| {
+        let key = SecretKey::generate();
+        let register = |activity_id: &str, ticket: String, versions: Vec<u16>| {
             register_endpoint(
                 &db,
                 &offers,
                 RegisterEndpoint {
                     activity_id: activity_id.into(),
-                    record: vec![],
+                    ticket,
                     versions,
                 },
             )
@@ -930,26 +834,49 @@ mod tests {
         let dao = db.as_dao::<ActivityDao>();
         dao.create_if_not_exists("a1", "agreement").await.unwrap();
 
-        let refused = reason(register("a1", vec![CALLS_VERSION]).await);
+        let refused = reason(register("a1", ticket(&key, 1), vec![CALLS_VERSION]).await);
         assert!(refused.contains("disabled"), "{}", refused);
         on.store(true, Ordering::SeqCst);
         assert!(matches!(
-            register("unknown", vec![CALLS_VERSION]).await,
+            register("unknown", ticket(&key, 1), vec![CALLS_VERSION]).await,
             Err(RpcMessageError::NotFound(_))
         ));
-        let refused = reason(register("a1", vec![1]).await);
+        let refused = reason(register("a1", ticket(&key, 1), vec![1, 2]).await);
         assert!(refused.contains("version"), "{}", refused);
         // Refusals so far leave the first registration open.
         assert!(offers.reserve("a1", Instant::now()));
-        let refused = reason(register("a1", vec![CALLS_VERSION]).await);
+        let refused = reason(register("a1", ticket(&key, 1), vec![CALLS_VERSION]).await);
         assert!(refused.contains("already"), "{}", refused);
 
         dao.create_if_not_exists("a2", "agreement").await.unwrap();
         let initialized = ActivityState::from(StatePair(State::Initialized, None));
         set_persisted_state(&db, "a2", initialized).await.unwrap();
-        let refused = reason(register("a2", vec![CALLS_VERSION]).await);
+        let refused = reason(register("a2", ticket(&key, 1), vec![CALLS_VERSION]).await);
         assert!(refused.contains("not New"), "{}", refused);
         assert!(offers.reserve("a2", Instant::now()));
+
+        // Not a ticket: refused, and no second try.
+        dao.create_if_not_exists("a3", "agreement").await.unwrap();
+        let refused = reason(register("a3", "endpoint123".into(), vec![CALLS_VERSION]).await);
+        assert!(refused.contains("ticket"), "{}", refused);
+        let refused = reason(register("a3", ticket(&key, 1), vec![CALLS_VERSION]).await);
+        assert!(refused.contains("already"), "{}", refused);
+
+        dao.create_if_not_exists("a4", "agreement").await.unwrap();
+        assert!(matches!(
+            register("a4", ticket(&key, 1), vec![CALLS_VERSION]).await,
+            Ok(RegisterEndpointResult::Registered { .. })
+        ));
+        assert_eq!(offers.lock()["a4"].slot_ticket(), Some(ticket(&key, 1)));
+    }
+
+    impl Entry {
+        fn slot_ticket(&self) -> Option<String> {
+            match &self.slot {
+                Slot::Offered(r) | Slot::Confirmed { endpoint: r, .. } => r.ticket.clone(),
+                _ => None,
+            }
+        }
     }
 
     pub(super) fn agreement(
@@ -982,59 +909,38 @@ mod tests {
         .unwrap()
     }
 
-    async fn record_of(ids: Identities, signer: InMemorySigner) -> (Endpoint, Vec<u8>) {
-        let ep = Endpoint::builder(signer, ids)
-            .transport_mode(TransportMode::DirectOnly)
-            .bind_addr(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
-            .bind()
-            .await
-            .unwrap();
-        let record = ep.local_record().to_bytes().to_vec();
-        (ep, record)
-    }
-
-    #[actix_rt::test]
-    async fn voucher_fields() {
-        let signer = InMemorySigner::new();
-        let (e, other) = (signer.generate(), signer.generate());
+    #[test]
+    fn voucher_fields() {
+        let key = SecretKey::generate();
         let (p, r) = (NodeId::from([1u8; 20]), NodeId::from([2u8; 20]));
-        let (ep, record) = record_of(Identities::new(e), signer.clone()).await;
         let now = SystemTime::now();
         let a = agreement(p, r, AgreementState::Approved);
-        let subject = record_subject(&verify_record(&record).unwrap()).unwrap();
+        let subject = ticket_subject(&ticket(&key, 1)).unwrap();
         let v = endpoint_voucher(&a, "activity", subject, now).unwrap();
-        let local = ep.local_record();
-        assert_eq!(
-            (v.principal(), v.counterparty(), v.subject()),
-            (to_p2p(p), to_p2p(r), e)
-        );
+        assert_eq!((v.principal(), v.counterparty()), (p, r));
         assert_eq!(v.agreement_id, "agreement");
         assert_eq!(v.activity_id, "activity");
-        assert_eq!(v.subject_endpoint, *local.endpoint_id().as_bytes());
-        assert_eq!(v.subject_instance, local.instance_id());
+        assert_eq!(v.subject_endpoint, *key.public().as_bytes());
         assert_eq!(v.expires_at, unix(now + VOUCHER_LIFETIME));
 
-        // Not for an agreement that is not approved, a broken record or
-        // one with more than one identity.
+        // Not for an agreement that is not approved, nor for a broken
+        // ticket.
         let pending = agreement(p, r, AgreementState::Pending);
         assert!(endpoint_voucher(&pending, "activity", subject, now).is_err());
-        let mut broken = record.clone();
-        broken[10] ^= 1;
-        assert!(verify_record(&broken).is_err());
-        let (ep2, two) = record_of(Identities::with_aliases(e, [other]), signer).await;
-        assert!(record_subject(&verify_record(&two).unwrap()).is_err());
-        ep.close().await;
-        ep2.close().await;
+        assert!(ticket_subject("endpointabc").is_err());
     }
 
-    /// From the registration to the requestor's `GetEndpoint`: the offer
-    /// of `Create` and the current offer, with the renewed record and a new
-    /// voucher, for the agreement's requestor only.
+    /// The requestor's `ConnectEndpoint`: the ExeUnit admits the
+    /// requestor's ticket, then the answer is its ticket with a new
+    /// voucher, for the agreement's requestor only. A second call passes
+    /// the new ticket on. No endpoint once the ExeUnit is gone or the
+    /// activity ended.
     #[actix_rt::test]
-    async fn current_offer_for_the_requestor() {
+    async fn connect_endpoint_for_the_requestor() {
         let _bus = BUS_TESTS.lock().await;
-        let signer = InMemorySigner::new();
-        let p = NodeId::from(*signer.generate().as_bytes());
+        no_router();
+        let signer = TestSigner::new();
+        let p = signer.generate();
         let r = NodeId::from([2u8; 20]);
         let approved = agreement(p, r, AgreementState::Approved);
         let _ = bus::bind(market::local::BUS_ID, move |_: market::GetAgreement| {
@@ -1045,92 +951,146 @@ mod tests {
         let _ = bus::bind(identity::BUS_ID, move |msg: identity::Sign| {
             let mut digest = [0u8; 32];
             digest.copy_from_slice(&msg.payload);
-            let signature = key.sign_blocking(to_p2p(msg.node_id), &digest).unwrap();
-            async move { Ok(signature.as_bytes().to_vec()) }
+            let signature = key.sign(msg.node_id, &digest).unwrap();
+            async move { Ok(signature) }
         });
-        let db =
-            DbExecutor::in_memory(&format!("exeunit-endpoint-{}", uuid::Uuid::new_v4())).unwrap();
-        db.apply_migration(crate::db::migrations::MIGRATIONS)
-            .unwrap();
+        // The ExeUnit: keeps what it was told, answers its ticket on port 2.
+        let exe_unit = SecretKey::generate();
+        let admitted: Arc<Mutex<Vec<String>>> = Default::default();
+        let (told, current) = (admitted.clone(), ticket(&exe_unit, 2));
+        let _ = bus::bind(
+            &activity::exeunit::local_bus_id("a1"),
+            move |msg: AdmitRequestorEndpoint| {
+                told.lock().unwrap().push(msg.ticket);
+                let current = current.clone();
+                async move { Ok(current) }
+            },
+        );
+        let db = db().await;
         db.as_dao::<ActivityDao>()
             .create_if_not_exists("a1", "agreement")
             .await
             .unwrap();
 
-        // Registered (past the checks of `register_endpoint`) and
-        // confirmed by `Initialized`.
-        let keys = ExeUnitKeys::new();
-        let first = keys.record(1, hour());
+        // Registered and confirmed by `Initialized`.
         let offers = Offers::default();
         assert!(offers.reserve("a1", Instant::now()));
-        let msg = RegisterEndpoint {
-            activity_id: "a1".into(),
-            record: first.to_bytes().to_vec(),
-            versions: vec![CALLS_VERSION],
-        };
-        let (voucher, subject, record) = vouch(&db, &msg).await.unwrap();
-        offers.offer(
-            "a1",
-            Registered {
-                id: "id1".into(),
-                voucher,
-                subject,
-                record: Some(record),
-            },
-        );
+        offers.offer("a1", registered(&exe_unit, "id1"));
         offers.on_state("a1", State::Initialized, Some("id1"));
-        let created = offers.take("a1", Instant::now()).unwrap();
-        let checked = |offer: &DataChannelOffer| {
+        assert_eq!(offers.take("a1"), flag());
+
+        let requestor = SecretKey::generate();
+        let ask = |caller: NodeId, ticket: String, versions: Vec<u16>| {
+            connect_endpoint(
+                &db,
+                &offers,
+                caller.to_string(),
+                ConnectEndpoint {
+                    activity_id: "a1".into(),
+                    ticket,
+                    versions,
+                },
+            )
+        };
+        let checked = |offer: &EndpointOffer| {
             let v = SignedVoucher::verify(&offer.voucher, SystemTime::now()).unwrap();
-            assert_eq!(
-                (v.principal(), v.counterparty(), v.subject()),
-                (to_p2p(p), to_p2p(r), keys.e)
-            );
+            assert_eq!((v.principal(), v.counterparty()), (p, r));
             assert_eq!(
                 (v.agreement_id.as_str(), v.activity_id.as_str()),
                 ("agreement", "a1")
             );
-            assert_eq!(v.subject_endpoint, *keys.key.public().as_bytes());
+            assert_eq!(v.subject_endpoint, *exe_unit.public().as_bytes());
             assert_eq!(offer.versions, vec![CALLS_VERSION]);
             v
         };
-        let created_voucher = checked(&created);
-        assert_eq!(created.record, first.to_bytes());
+        let first = ask(r, ticket(&requestor, 7), vec![CALLS_VERSION])
+            .await
+            .unwrap()
+            .unwrap();
+        let first_voucher = checked(&first);
+        // The ExeUnit's answer, kept as its latest ticket.
+        assert_eq!(first.ticket, ticket(&exe_unit, 2));
+        assert_eq!(offers.current("a1").unwrap().1, ticket(&exe_unit, 2));
+        assert_eq!(*admitted.lock().unwrap(), [ticket(&requestor, 7)]);
+        // Again, from another address of the requestor: a new voucher.
+        let again = ask(r, ticket(&requestor, 8), vec![2, CALLS_VERSION])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(checked(&again).nonce, first_voucher.nonce);
+        assert_eq!(
+            *admitted.lock().unwrap(),
+            [ticket(&requestor, 7), ticket(&requestor, 8)]
+        );
 
-        // Renewed by the ExeUnit; the requestor asks.
-        let renewed = keys.record(2, hour() + Duration::from_secs(1200));
-        update_endpoint(
+        // Nobody else; nothing reaches the ExeUnit.
+        for caller in [NodeId::from([9u8; 20]), p] {
+            assert!(matches!(
+                ask(caller, ticket(&requestor, 9), vec![CALLS_VERSION]).await,
+                Err(RpcMessageError::Forbidden(_))
+            ));
+        }
+        // Not a ticket; no common version.
+        assert!(matches!(
+            ask(r, "endpointabc".into(), vec![CALLS_VERSION]).await,
+            Err(RpcMessageError::BadRequest(_))
+        ));
+        assert_eq!(ask(r, ticket(&requestor, 9), vec![2]).await.unwrap(), None);
+        assert_eq!(admitted.lock().unwrap().len(), 2);
+
+        // An ExeUnit that answers with another endpoint's ticket.
+        let _ = bus::bind(
+            &activity::exeunit::local_bus_id("a1"),
+            move |_: AdmitRequestorEndpoint| async move { Ok(ticket(&SecretKey::generate(), 2)) },
+        );
+        assert!(matches!(
+            ask(r, ticket(&requestor, 9), vec![CALLS_VERSION]).await,
+            Err(RpcMessageError::Service(_))
+        ));
+        // An ExeUnit that closed its endpoint: none, for good.
+        let _ = bus::bind(
+            &activity::exeunit::local_bus_id("a1"),
+            move |_: AdmitRequestorEndpoint| async move {
+                Err::<String, _>(RpcMessageError::Service("closed".into()))
+            },
+        );
+        assert_eq!(
+            ask(r, ticket(&requestor, 9), vec![CALLS_VERSION])
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(offers.current("a1").is_none());
+
+        // The ExeUnit is gone (nothing at its address): none either.
+        db.as_dao::<ActivityDao>()
+            .create_if_not_exists("a2", "agreement")
+            .await
+            .unwrap();
+        assert!(offers.reserve("a2", Instant::now()));
+        offers.offer("a2", registered(&exe_unit, "id2"));
+        offers.on_state("a2", State::Initialized, Some("id2"));
+        let gone = connect_endpoint(
+            &db,
             &offers,
-            &UpdateEndpoint {
-                activity_id: "a1".into(),
-                registration_id: "id1".into(),
-                record: Some(renewed.to_bytes().to_vec()),
+            r.to_string(),
+            ConnectEndpoint {
+                activity_id: "a2".into(),
+                ticket: ticket(&requestor, 7),
+                versions: vec![CALLS_VERSION],
             },
         )
-        .unwrap();
-        let ask = |caller: NodeId| {
-            get_endpoint(
-                &db,
-                &offers,
-                caller.to_string(),
-                GetEndpoint {
-                    activity_id: "a1".into(),
-                },
-            )
-        };
-        let current = ask(r).await.unwrap().unwrap();
-        assert_eq!(current.record, renewed.to_bytes());
-        let current_voucher = checked(&current);
-        assert_ne!(current_voucher.nonce, created_voucher.nonce);
+        .await;
+        assert_eq!(gone.unwrap(), None);
+        assert!(offers.current("a2").is_none());
 
-        // Nobody else.
-        assert!(matches!(
-            ask(NodeId::from([9u8; 20])).await,
-            Err(RpcMessageError::Forbidden(_))
-        ));
-        assert!(matches!(ask(p).await, Err(RpcMessageError::Forbidden(_))));
         // No endpoint once the activity ended.
         offers.on_state("a1", State::Terminated, None);
-        assert_eq!(ask(r).await.unwrap(), None);
+        assert_eq!(
+            ask(r, ticket(&requestor, 9), vec![CALLS_VERSION])
+                .await
+                .unwrap(),
+            None
+        );
     }
 }

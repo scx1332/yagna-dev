@@ -1,8 +1,8 @@
 //! The calls of a linked activity (`ya_data_channel::exeunit`).
 //!
 //! * [`forward`] sends an allowlisted call of the activity on the link's
-//!   connection, the one whose endpoint and instance were vouched for,
-//!   when the path rule holds ([`path_allows`]). Without a usable
+//!   connection, the one to the endpoint the provider vouched for, when the
+//!   path rule holds ([`path_allows`]). Without a usable
 //!   connection the call goes the old way, through the provider's yagna,
 //!   at once.
 //! * A call falls back to the old way only when the ExeUnit cannot have
@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures::channel::mpsc as bus_mpsc;
 use futures::future::LocalBoxFuture;
@@ -25,17 +26,17 @@ use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 
 use ya_core_model::NodeId;
+use ya_data_channel::codes;
+use ya_data_channel::endpoint::{is_closed, path_of, PathKind};
 use ya_data_channel::exeunit::{CallAddress, MAX_REQUEST_FRAME};
-use ya_data_channel::golem_p2p::iroh::endpoint::{ReadError, ReadExactError, VarInt, WriteError};
-use ya_data_channel::golem_p2p::iroh::EndpointId;
-use ya_data_channel::golem_p2p::wire::codes;
-use ya_data_channel::golem_p2p::{self as golem_p2p, Connection, PathKind, RecvStream, SendStream};
-use ya_data_channel::proto::codes as dc_codes;
+use ya_data_channel::iroh::endpoint::{
+    Connection, ReadError, ReadExactError, RecvStream, SendStream, VarInt, WriteError,
+};
 use ya_sb_proto::codec::GsbMessage;
 use ya_sb_proto::CallReplyCode;
 use ya_service_bus::ResponseChunk;
 
-use super::super::{to_p2p, LinkCounters};
+use super::super::LinkCounters;
 use crate::hybrid::codec;
 
 /// Replies of a call as the net's local bus handler takes them.
@@ -51,7 +52,7 @@ const MAX_REPLY_FRAME: usize = 64 * 1024 * 1024;
 /// ExeUnit; such calls may go to the ExeUnit's endpoint.
 pub(super) fn call_activity(address: &str, to: NodeId) -> Option<String> {
     CallAddress::parse(address)
-        .filter(|a| a.provider == to_p2p(to))
+        .filter(|a| a.provider == to)
         .map(|a| a.activity_id.to_string())
 }
 
@@ -64,17 +65,15 @@ pub(super) fn path_allows(link: PathKind, provider_p2p: bool) -> bool {
     link == PathKind::Direct || !provider_p2p
 }
 
-/// A vouched ExeUnit endpoint we keep a connection to, for one activity.
+/// The link to the ExeUnit of one activity: the connection we keep to the
+/// endpoint the provider vouched for.
 pub(super) struct Link {
     pub(super) activity_id: String,
     pub(super) agreement_id: String,
     pub(super) requestor: NodeId,
     pub(super) provider: NodeId,
-    /// `E`, the endpoint's only identity.
-    pub(super) subject: golem_p2p::NodeId,
-    pub(super) endpoint: EndpointId,
-    pub(super) instance: [u8; 16],
-    conn: Mutex<Option<Connection>>,
+    /// Only a connection to the vouched endpoint is set here.
+    conn: watch::Sender<Option<Connection>>,
     stop: watch::Sender<bool>,
 }
 
@@ -84,46 +83,46 @@ impl Link {
         agreement_id: String,
         requestor: NodeId,
         provider: NodeId,
-        subject: golem_p2p::NodeId,
-        endpoint: EndpointId,
-        instance: [u8; 16],
     ) -> Arc<Self> {
         Arc::new(Link {
             activity_id,
             agreement_id,
             requestor,
             provider,
-            subject,
-            endpoint,
-            instance,
-            conn: Mutex::new(None),
+            conn: watch::channel(None).0,
             stop: watch::channel(false).0,
         })
     }
 
-    fn conn(&self) -> Option<Connection> {
-        self.conn.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
     pub(super) fn set_conn(&self, conn: Option<Connection>) {
-        *self.conn.lock().unwrap_or_else(|e| e.into_inner()) = conn;
-    }
-
-    /// Whether `conn` is to the vouched endpoint and instance.
-    pub(super) fn is_vouched(&self, conn: &Connection) -> bool {
-        conn.remote_endpoint_id() == self.endpoint && conn.peer().instance_id() == self.instance
+        self.conn.send_replace(conn);
     }
 
     /// The connection a call may go on now.
     fn usable(&self) -> Option<Connection> {
-        self.conn().filter(|c| !c.is_closed() && self.is_vouched(c))
+        self.conn.borrow().clone().filter(|c| !is_closed(c))
+    }
+
+    /// Waits up to `within` for a connection; `false` if there is none by
+    /// then, or the link ended.
+    pub(super) async fn connected(&self, within: Duration) -> bool {
+        let mut conn = self.conn.subscribe();
+        let connected = async {
+            tokio::select! {
+                _ = self.stopped() => false,
+                c = conn.wait_for(|c| c.is_some()) => c.is_ok(),
+            }
+        };
+        tokio::time::timeout(within, connected)
+            .await
+            .unwrap_or(false)
     }
 
     /// Stops the link's dialing and closes its connection.
     pub(super) fn stop(&self) {
         self.stop.send_replace(true);
-        if let Some(conn) = self.conn.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            conn.close();
+        if let Some(conn) = self.conn.send_replace(None) {
+            conn.close(codes::CANCELLED, b"link dropped");
         }
     }
 
@@ -181,11 +180,6 @@ impl Links {
         {
             links.remove(&link.activity_id);
         }
-    }
-
-    /// Whether any link calls as `requestor`.
-    pub(super) fn any_of(&self, requestor: NodeId) -> bool {
-        self.lock().values().any(|l| l.requestor == requestor)
     }
 
     pub(super) fn len(&self) -> usize {
@@ -320,7 +314,7 @@ where
     };
     let (tx, rx) = bus_mpsc::channel(1);
     tokio::task::spawn_local(async move {
-        let path = conn.path();
+        let path = path_of(&conn);
         if path != PathKind::Direct && !path_allows(path, is_p2p().await) {
             log::trace!(
                 "Net: ExeUnit of {} not used, its path is {path:?} and the provider's is direct",
@@ -331,9 +325,8 @@ where
             return;
         }
         let (link_tx, link_rx) = mpsc::channel(REPLY_QUEUE);
-        let (from, subject) = (to_p2p(link.requestor), link.subject);
         let open = async move {
-            conn.open_bi(from, subject)
+            conn.open_bi()
                 .await
                 .map(|(send, recv)| QuicCall {
                     send,
@@ -515,7 +508,7 @@ fn reply_error(e: impl std::fmt::Display) -> Direct {
 fn after_write(e: StreamError, replied: bool) -> Direct {
     match e {
         StreamError::Reset(code)
-            if !replied && (code == dc_codes::NOT_ADMITTED || code == dc_codes::BUSY) =>
+            if !replied && (code == codes::NOT_ADMITTED || code == codes::BUSY) =>
         {
             Direct::NotSent(format!("refused by the ExeUnit (code {code})"))
         }
@@ -911,8 +904,8 @@ mod tests {
     async fn fallback_decision_table() {
         let full = |d: &[u8]| frame(gsb::reply_ok("1", ResponseChunk::Full(d.to_vec())));
         let part = |d: &[u8]| frame(gsb::reply_ok("1", ResponseChunk::Part(d.to_vec())));
-        let not_admitted: fn() -> StreamError = || StreamError::Reset(dc_codes::NOT_ADMITTED);
-        let busy: fn() -> StreamError = || StreamError::Reset(dc_codes::BUSY);
+        let not_admitted: fn() -> StreamError = || StreamError::Reset(codes::NOT_ADMITTED);
+        let busy: fn() -> StreamError = || StreamError::Reset(codes::BUSY);
         let timed_out: fn() -> StreamError = || StreamError::Reset(codes::TIMED_OUT);
 
         // (case, script, falls back)

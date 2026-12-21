@@ -1,29 +1,30 @@
-//! The voucher: the agreement's provider identity `P` states that the
-//! golem-p2p endpoint `X` with identity `E` acts for it in activity `A` of
-//! agreement `G` with requestor `R`, until `T`.
+//! The voucher: the agreement's provider identity `P` states that the iroh
+//! endpoint `X` acts for it in activity `A` of agreement `G` with requestor
+//! `R`, until `T`.
 //!
 //! Signed by the provider's yagna (activity service, `identity::Sign`) and
-//! checked by the requestor's yagna before it admits the endpoint. The
+//! checked by the requestor's yagna before it dials the endpoint. The
 //! signed bytes are exactly the transmitted `postcard(Voucher)`, under a
-//! domain tag of its own, so no other yagna or golem-p2p signature can be
-//! taken for a voucher.
+//! domain tag of its own, so no other yagna signature can be taken for a
+//! voucher. The signature is yagna's: 65 bytes `v || r || s` over a 32-byte
+//! prehash, `v` the raw recovery id (0 or 1; 27 or 28 also accepted).
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sha3::Keccak256;
 
-use golem_p2p::{NodeId, Signature};
+use ya_client_model::NodeId;
 
-/// Domain tag: golem-p2p records use "golem-p2p/node-record/v1\0",
-/// certificates "golem-p2p/membership/v1\0".
-pub const VOUCHER_DOMAIN: &[u8] = b"yagna/data-channel/voucher/v1\0";
-pub const VOUCHER_VERSION: u8 = 1;
+/// Domain tag; the one of version 1 was "yagna/data-channel/voucher/v1\0".
+pub const VOUCHER_DOMAIN: &[u8] = b"yagna/exeunit-link/voucher/v2\0";
+pub const VOUCHER_VERSION: u8 = 2;
 pub const MAX_VOUCHER_SIZE: usize = 1024;
 /// Issued vouchers are valid this long; verifiers refuse more than 1 h.
 pub const VOUCHER_LIFETIME: Duration = Duration::from_secs(600);
 pub const MAX_VOUCHER_LIFETIME: Duration = Duration::from_secs(3600);
-/// As golem-p2p's records.
 pub const MAX_CLOCK_SKEW: Duration = Duration::from_secs(300);
 /// Longest agreement or activity ID in a voucher.
 pub const MAX_ID_LEN: usize = 128;
@@ -47,12 +48,8 @@ pub struct Voucher {
     pub counterparty: [u8; 20],
     pub agreement_id: String,
     pub activity_id: String,
-    /// `E`, the endpoint's identity.
-    pub subject: [u8; 20],
     /// `X`, the endpoint's iroh ID.
     pub subject_endpoint: [u8; 32],
-    /// `instance_id` of the subject's record.
-    pub subject_instance: [u8; 16],
     /// Unix seconds.
     pub issued_at: u64,
     pub expires_at: u64,
@@ -89,28 +86,23 @@ fn unix(t: SystemTime) -> u64 {
 
 impl Voucher {
     /// A voucher for an ExeUnit endpoint, valid for [`VOUCHER_LIFETIME`].
-    #[allow(clippy::too_many_arguments)]
     pub fn exe_unit(
         principal: NodeId,
         counterparty: NodeId,
         agreement_id: &str,
         activity_id: &str,
-        subject: NodeId,
         subject_endpoint: [u8; 32],
-        subject_instance: [u8; 16],
         now: SystemTime,
     ) -> Self {
         let issued_at = unix(now);
         Voucher {
             version: VOUCHER_VERSION,
             role: VoucherRole::ExeUnit,
-            principal: *principal.as_bytes(),
-            counterparty: *counterparty.as_bytes(),
+            principal: principal.into_array(),
+            counterparty: counterparty.into_array(),
             agreement_id: agreement_id.to_string(),
             activity_id: activity_id.to_string(),
-            subject: *subject.as_bytes(),
             subject_endpoint,
-            subject_instance,
             issued_at,
             expires_at: issued_at + VOUCHER_LIFETIME.as_secs(),
             nonce: rand::random(),
@@ -118,15 +110,11 @@ impl Voucher {
     }
 
     pub fn principal(&self) -> NodeId {
-        NodeId::from_bytes(self.principal)
+        NodeId::from(self.principal)
     }
 
     pub fn counterparty(&self) -> NodeId {
-        NodeId::from_bytes(self.counterparty)
-    }
-
-    pub fn subject(&self) -> NodeId {
-        NodeId::from_bytes(self.subject)
+        NodeId::from(self.counterparty)
     }
 
     /// The bytes to sign.
@@ -172,6 +160,34 @@ impl Voucher {
     }
 }
 
+/// The node whose key made `signature` (`v || r || s`) over `prehash`.
+/// High-s signatures are refused, so a signature has one form only.
+pub fn recover(signature: &[u8], prehash: &[u8; 32]) -> Option<NodeId> {
+    let (v, rs) = signature.split_first().filter(|(_, rs)| rs.len() == 64)?;
+    let v = match *v {
+        v @ (0 | 1) => v,
+        v @ (27 | 28) => v - 27,
+        _ => return None,
+    };
+    let recid = RecoveryId::from_byte(v)?;
+    let sig = Signature::from_slice(rs).ok()?;
+    if sig.normalize_s() != sig {
+        return None;
+    }
+    let key = VerifyingKey::recover_from_prehash(prehash, &sig, recid).ok()?;
+    Some(node_id_of(&key))
+}
+
+/// The node ID of a public key: the last 20 bytes of the Keccak-256 of its
+/// uncompressed form, without the leading `0x04`.
+fn node_id_of(key: &VerifyingKey) -> NodeId {
+    let point = key.to_sec1_point(false);
+    let hash = Keccak256::digest(&point.as_bytes()[1..]);
+    let mut id = [0u8; 20];
+    id.copy_from_slice(&hash[12..]);
+    NodeId::from(id)
+}
+
 impl SignedVoucher {
     /// The wire form of a signed voucher.
     pub fn assemble(payload: Vec<u8>, signature: Vec<u8>) -> Vec<u8> {
@@ -179,10 +195,9 @@ impl SignedVoucher {
     }
 
     /// Strict decode (no trailing bytes), size limit, version, lifetime
-    /// bounds, and the signature recovers `principal` (golem-p2p's
-    /// `Signature::recover_node_id`, which also refuses high-s). Does not
-    /// check the role, the agreement or the activity: that is the caller's
-    /// job.
+    /// bounds, and the signature recovers `principal`. Does not check the
+    /// role, the parties, the agreement, the activity or the endpoint: that
+    /// is the caller's job.
     pub fn verify(bytes: &[u8], now: SystemTime) -> Result<Voucher, VoucherError> {
         if bytes.len() > MAX_VOUCHER_SIZE {
             return Err(VoucherError::TooLarge(bytes.len()));
@@ -198,58 +213,89 @@ impl SignedVoucher {
             return Err(VoucherError::Malformed("trailing payload bytes"));
         }
         voucher.validate(now)?;
-        let signature =
-            Signature::from_slice(&signed.signature).map_err(|_| VoucherError::Signature)?;
-        match signature.recover_node_id(&Voucher::digest_of(&signed.payload)) {
-            Ok(signer) if signer == voucher.principal() => Ok(voucher),
+        match recover(&signed.signature, &Voucher::digest_of(&signed.payload)) {
+            Some(signer) if signer == voucher.principal() => Ok(voucher),
             _ => Err(VoucherError::Signature),
+        }
+    }
+}
+
+/// Keys that sign as yagna's identity service does, for tests of the
+/// crates that check vouchers.
+#[cfg(any(test, feature = "testing"))]
+pub mod testing {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use k256::ecdsa::SigningKey;
+
+    use super::*;
+
+    /// Identities and their keys; clones share them.
+    #[derive(Clone, Default)]
+    pub struct TestSigner {
+        keys: Arc<Mutex<HashMap<NodeId, SigningKey>>>,
+    }
+
+    impl TestSigner {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// A new identity.
+        pub fn generate(&self) -> NodeId {
+            let key = loop {
+                if let Ok(key) = SigningKey::from_slice(&rand::random::<[u8; 32]>()) {
+                    break key;
+                }
+            };
+            let id = node_id_of(key.verifying_key());
+            self.keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, key);
+            id
+        }
+
+        /// `identity::Sign` of `id` over `prehash`: `v || r || s`; `None`
+        /// for an identity it does not have.
+        pub fn sign(&self, id: NodeId, prehash: &[u8]) -> Option<Vec<u8>> {
+            let keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+            let (sig, recid) = keys.get(&id)?.sign_prehash_recoverable(prehash);
+            let mut out = vec![recid.to_byte()];
+            out.extend_from_slice(&sig.to_bytes());
+            Some(out)
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::testing::TestSigner;
     use super::*;
-    use golem_p2p::record::NodeRecord;
-    use golem_p2p::InMemorySigner;
 
     fn now() -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_800_000_000)
     }
 
     struct Keys {
-        signer: InMemorySigner,
+        signer: TestSigner,
         p: NodeId,
         r: NodeId,
-        e: NodeId,
     }
 
     fn keys() -> Keys {
-        let signer = InMemorySigner::new();
-        let (p, r, e) = (signer.generate(), signer.generate(), signer.generate());
-        Keys { signer, p, r, e }
+        let signer = TestSigner::new();
+        let (p, r) = (signer.generate(), signer.generate());
+        Keys { signer, p, r }
     }
 
     fn voucher(k: &Keys) -> Voucher {
-        Voucher::exe_unit(
-            k.p,
-            k.r,
-            "agreement",
-            "activity",
-            k.e,
-            [7; 32],
-            [9; 16],
-            now(),
-        )
+        Voucher::exe_unit(k.p, k.r, "agreement", "activity", [7; 32], now())
     }
 
     fn sign_as(k: &Keys, id: NodeId, payload: &[u8]) -> Vec<u8> {
-        let digest = Voucher::digest_of(payload);
-        k.signer
-            .sign_blocking(id, &digest)
-            .unwrap()
-            .as_bytes()
-            .to_vec()
+        k.signer.sign(id, &Voucher::digest_of(payload)).unwrap()
     }
 
     fn signed(k: &Keys, v: &Voucher) -> Vec<u8> {
@@ -266,7 +312,7 @@ mod tests {
         assert_eq!(back, v);
         assert_eq!(back.principal(), k.p);
         assert_eq!(back.counterparty(), k.r);
-        assert_eq!(back.subject(), k.e);
+        assert_eq!(back.subject_endpoint, [7; 32]);
         assert_eq!(back.role, VoucherRole::ExeUnit);
         assert_eq!(back.expires_at - back.issued_at, 600);
     }
@@ -276,9 +322,9 @@ mod tests {
     #[test]
     fn identity_service_signature() {
         let secret = ethsign::SecretKey::from_raw(&[42; 32]).unwrap();
-        let p = NodeId::from_bytes(*secret.public().address());
+        let p = NodeId::from(*secret.public().address());
         let k = keys();
-        let v = Voucher::exe_unit(p, k.r, "g", "a", k.e, [1; 32], [2; 16], now());
+        let v = Voucher::exe_unit(p, k.r, "g", "a", [1; 32], now());
         let payload = v.encode();
         let s = secret.sign(&Voucher::digest_of(&payload)).unwrap();
         assert!(s.v == 0 || s.v == 1);
@@ -292,8 +338,24 @@ mod tests {
         // The legacy Ethereum offset of v is accepted too.
         let mut legacy = sig.clone();
         legacy[0] += 27;
-        let bytes = SignedVoucher::assemble(payload, legacy);
+        let bytes = SignedVoucher::assemble(payload.clone(), legacy);
         assert!(SignedVoucher::verify(&bytes, now()).is_ok());
+        // Any other v, or another length, is not.
+        for bad in [
+            {
+                let mut s = sig.clone();
+                s[0] = 2;
+                s
+            },
+            sig[..64].to_vec(),
+            [sig.clone(), vec![0]].concat(),
+        ] {
+            let bytes = SignedVoucher::assemble(payload.clone(), bad);
+            assert_eq!(
+                SignedVoucher::verify(&bytes, now()),
+                Err(VoucherError::Signature)
+            );
+        }
     }
 
     /// n - s with v flipped is the same signature in high-s form; refused.
@@ -341,7 +403,7 @@ mod tests {
     fn signed_by_someone_else() {
         let k = keys();
         let payload = voucher(&k).encode();
-        let sig = sign_as(&k, k.e, &payload);
+        let sig = sign_as(&k, k.r, &payload);
         let bytes = SignedVoucher::assemble(payload, sig);
         assert_eq!(
             SignedVoucher::verify(&bytes, now()),
@@ -402,12 +464,15 @@ mod tests {
             Err(VoucherError::Malformed("trailing payload bytes"))
         );
 
-        let mut other = v.clone();
-        other.version = 2;
-        assert_eq!(
-            SignedVoucher::verify(&signed(&k, &other), now()),
-            Err(VoucherError::Version(2))
-        );
+        // Version 1 (the voucher of golem-p2p records) and any later one.
+        for version in [1, 3] {
+            let mut other = v.clone();
+            other.version = version;
+            assert_eq!(
+                SignedVoucher::verify(&signed(&k, &other), now()),
+                Err(VoucherError::Version(version))
+            );
+        }
     }
 
     #[test]
@@ -432,15 +497,18 @@ mod tests {
         );
     }
 
-    /// A signature over the golem-p2p record digest of the same bytes is not
-    /// a voucher signature.
+    /// A signature of the same bytes under another domain (here the one of
+    /// version 1) is not a voucher signature.
     #[test]
     fn other_domain_does_not_verify() {
         let k = keys();
         let payload = voucher(&k).encode();
-        let digest = NodeRecord::digest_of(&payload);
-        let sig = k.signer.sign_blocking(k.p, &digest).unwrap();
-        let bytes = SignedVoucher::assemble(payload, sig.as_bytes().to_vec());
+        let mut h = Sha256::new();
+        h.update(b"yagna/data-channel/voucher/v1\0");
+        h.update(&payload);
+        let digest: [u8; 32] = h.finalize().into();
+        let sig = k.signer.sign(k.p, &digest).unwrap();
+        let bytes = SignedVoucher::assemble(payload, sig);
         assert_eq!(
             SignedVoucher::verify(&bytes, now()),
             Err(VoucherError::Signature)

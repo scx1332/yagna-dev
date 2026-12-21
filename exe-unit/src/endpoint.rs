@@ -3,14 +3,18 @@
 //! instead of through the provider's yagna.
 //!
 //! Set up before `Initialized`, all of it within [`DEADLINE`] of the start:
-//! the bind, the registration with the provider's yagna (which vouches for
-//! the endpoint) and the NAT opening toward the requestor. The
-//! `Initialized` report then carries the registration ID; without it the
-//! provider drops the registration and the activity uses its yagna only.
-//! The endpoint closes if the requestor has not connected within
-//! [`CONNECT_WITHIN`] of `Initialized`, and on shutdown. While it runs,
-//! each renewed record goes to the provider's yagna, which gives the
-//! current one to the requestor when it asks.
+//! the bind and the registration of the endpoint's ticket with the
+//! provider's yagna. The `Initialized` report then carries the
+//! registration ID; without it the provider drops the registration and the
+//! activity uses its yagna only.
+//!
+//! The endpoint takes connections only from the requestor endpoint the
+//! provider's yagna tells it (`AdmitRequestorEndpoint`, on the requestor's
+//! `ConnectEndpoint`), the latest one, and none before; it opens its NAT
+//! toward that endpoint before it answers. It closes if the requestor has
+//! not connected within [`CONNECT_WITHIN`] of `Initialized`, and on
+//! shutdown. While it runs, each new ticket (its addresses changed) goes to
+//! the provider's yagna.
 //!
 //! [`ExeUnitEndpoint`] is all the rest of the ExeUnit uses. Not in SGX
 //! builds: there the requestor's calls are encrypted for the provider's
@@ -27,14 +31,16 @@ use futures::FutureExt;
 use tokio::sync::watch;
 
 use ya_client_model::NodeId;
-use ya_core_model::activity::local::{RegisterEndpoint, RegisterEndpointResult, UpdateEndpoint};
+use ya_core_model::activity::local::{
+    AdmitRequestorEndpoint, RegisterEndpoint, RegisterEndpointResult, UpdateEndpoint,
+};
+use ya_core_model::activity::{self, RpcMessageError};
 use ya_core_model::net;
 use ya_core_model::net::local::GetDataChannelConfig;
-use ya_data_channel::client::{ClientConfig, DataEndpoint};
+use ya_data_channel::endpoint::{Addresses, EndpointConfig, LinkEndpoint, Transport};
 use ya_data_channel::exeunit::{
     dispatch_local, CallScope, CallServer, CallStats, Limits, CALLS_VERSION,
 };
-use ya_data_channel::golem_p2p::TransportMode;
 use ya_service_bus::{typed as bus, RpcEndpoint};
 
 use crate::message::Shutdown;
@@ -44,26 +50,22 @@ const KILL_SWITCH: &str = "EXE_UNIT_ENDPOINT";
 /// The whole setup, from the start of the ExeUnit; past it, the activity
 /// starts without the endpoint.
 const DEADLINE: Duration = Duration::from_secs(5);
-/// The requestor dials right after `Create`; one that has not by then
+/// The requestor connects right after `Create`; one that has not by then
 /// will not.
 const CONNECT_WITHIN: Duration = Duration::from_secs(60);
-/// A record update to the provider's yagna; the next one does not wait
+/// A ticket update to the provider's yagna; the next one does not wait
 /// longer.
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn to_p2p(id: NodeId) -> ya_data_channel::NodeId {
-    ya_data_channel::NodeId::from_bytes(id.into_array())
-}
-
-type Slot = Rc<RefCell<Option<Rc<DataEndpoint>>>>;
+type Slot = Rc<RefCell<Option<Rc<LinkEndpoint>>>>;
 type Stats = Rc<RefCell<Option<Arc<CallStats>>>>;
 
 /// What the provider's yagna registered.
 #[derive(Clone)]
 struct Registration {
     id: String,
-    /// The record registered; later ones are passed on.
-    record: Vec<u8>,
+    /// The ticket registered; later ones are passed on.
+    ticket: String,
 }
 
 /// The endpoint, from its start to the `Initialized` report and after.
@@ -147,17 +149,20 @@ impl ExeUnitEndpoint {
         self.report.borrow_mut().take()
     }
 
-    /// `Initialized` was reported: renewed records go to the provider's
-    /// yagna, and the endpoint closes unless the requestor connects in
-    /// time.
+    /// `Initialized` was reported: new tickets go to the provider's yagna,
+    /// and the endpoint closes unless the requestor connects in time.
     pub fn initialized(&self) {
+        self.initialized_within(CONNECT_WITHIN)
+    }
+
+    fn initialized_within(&self, within: Duration) {
         let Some(registration) = self.registered.borrow().clone() else {
             return;
         };
         let Some(endpoint) = self.endpoint.borrow().clone() else {
             return;
         };
-        tokio::task::spawn_local(pass_records(
+        tokio::task::spawn_local(pass_tickets(
             endpoint.clone(),
             self.report_url.clone(),
             self.activity_id.clone(),
@@ -165,10 +170,10 @@ impl ExeUnitEndpoint {
         ));
         let slot = self.endpoint.clone();
         tokio::task::spawn_local(async move {
-            if !endpoint.wait_for_peer(CONNECT_WITHIN).await {
+            if !endpoint.wait_for_peer(within).await {
                 log::info!(
                     "ExeUnit endpoint closed: the requestor did not connect within {} s",
-                    CONNECT_WITHIN.as_secs()
+                    within.as_secs()
                 );
                 close(&slot).await;
             }
@@ -190,8 +195,8 @@ async fn close(slot: &Slot) {
     }
 }
 
-/// Binds the endpoint, registers it and opens the NAT toward the
-/// requestor.
+/// Binds the endpoint, takes the provider yagna's admissions and registers
+/// the endpoint.
 async fn set_up(
     activity_id: String,
     report_url: String,
@@ -216,101 +221,116 @@ async fn set_up(
         return Err("no common protocol version".into());
     }
     let scope = CallScope {
-        requestor: to_p2p(requestor),
-        provider: to_p2p(provider),
+        requestor,
+        provider,
         activity_id: activity_id.clone(),
     };
     let (server, calls) = CallServer::new(scope, Limits::default());
     *stats.borrow_mut() = Some(server.stats());
     // On this (the actix) thread: the handlers of the calls are bound here.
     tokio::task::spawn_local(dispatch_local(calls));
-    let transport = match config.transport.as_str() {
-        "relay-only" => TransportMode::RelayOnly,
-        _ => TransportMode::DirectAndRelay,
-    };
-    let endpoint = DataEndpoint::start_serving(
-        ClientConfig {
+    let endpoint = LinkEndpoint::start(
+        EndpointConfig {
             relays: config.relay_urls,
             relay_ca_pem: config.relay_ca_pem,
-            transport,
+            transport: Transport::named(&config.transport),
+            addresses: Addresses::named(&config.addresses),
             bind_addr: None,
-            peer: to_p2p(requestor),
         },
         server,
-    )
-    .map_err(|e| e.to_string())?;
+    )?;
     let endpoint = Rc::new(endpoint);
     *slot.borrow_mut() = Some(endpoint.clone());
-    let record = endpoint.local_record().await.map_err(|e| e.to_string())?;
+    let ticket = endpoint.ticket().await?;
+    bind_admit(&activity_id, slot);
 
     let registered = bus::service(&report_url)
         .send(RegisterEndpoint {
             activity_id,
-            record: record.clone(),
+            ticket: ticket.clone(),
             versions: vec![CALLS_VERSION],
         })
         .await;
-    let (id, requestor_record) = match registered {
-        Ok(Ok(RegisterEndpointResult::Registered {
-            registration_id,
-            requestor_record,
-        })) => (registration_id, requestor_record),
+    let id = match registered {
+        Ok(Ok(RegisterEndpointResult::Registered { registration_id })) => registration_id,
         Ok(Ok(RegisterEndpointResult::Unavailable { reason })) => return Err(reason),
         Ok(Err(e)) => return Err(e.to_string()),
         // The provider's yagna does not know the call.
         Err(e) => return Err(e.to_string()),
     };
-    if !requestor_record.is_empty() {
-        match endpoint.open_nat_to(&requestor_record).await {
-            Ok(0) => {}
-            Ok(n) => log::debug!("ExeUnit endpoint: NAT opened toward {n} addresses"),
-            // The requestor's dial may still get through.
-            Err(e) => log::debug!("ExeUnit endpoint: NAT not opened: {e}"),
-        }
-    }
-    Ok(Registration { id, record })
+    Ok(Registration { id, ticket })
 }
 
-/// Passes each renewed record of the endpoint to the provider's yagna, and
-/// says when the endpoint closed.
-async fn pass_records(
-    endpoint: Rc<DataEndpoint>,
+/// Serves `AdmitRequestorEndpoint` of the provider's yagna, on the local
+/// bus only: the requestor endpoint to take connections from, and our
+/// ticket in the answer. Refused once the endpoint closed.
+fn bind_admit(activity_id: &str, slot: Slot) {
+    let ours = activity_id.to_string();
+    let _ = bus::bind(
+        &activity::exeunit::local_bus_id(activity_id),
+        move |msg: AdmitRequestorEndpoint| {
+            let endpoint = slot.borrow().clone();
+            let ours = ours.clone();
+            async move {
+                if msg.activity_id != ours {
+                    return Err(RpcMessageError::BadRequest("another activity".into()));
+                }
+                let endpoint =
+                    endpoint.ok_or_else(|| RpcMessageError::Service("endpoint closed".into()))?;
+                let admitted = endpoint
+                    .admit(&msg.ticket)
+                    .await
+                    .map_err(RpcMessageError::Service)?;
+                log::debug!(
+                    "ExeUnit endpoint: requestor endpoint admitted, NAT opened toward {} addresses",
+                    admitted.nat_opened
+                );
+                Ok(admitted.ticket)
+            }
+        },
+    );
+}
+
+/// Passes each new ticket of the endpoint to the provider's yagna, and says
+/// when the endpoint closed.
+async fn pass_tickets(
+    endpoint: Rc<LinkEndpoint>,
     report_url: String,
     activity_id: String,
     registration: Registration,
 ) {
-    let records = match endpoint.watch_record().await {
-        Ok(records) => records,
+    let tickets = match endpoint.watch_ticket().await {
+        Ok(tickets) => tickets,
         Err(e) => {
-            log::debug!("ExeUnit endpoint: records not passed on: {e}");
+            log::debug!("ExeUnit endpoint: tickets not passed on: {e}");
             return;
         }
     };
-    // The records end when the endpoint closes, whoever closes it.
+    // The tickets end when the endpoint closes, whoever closes it.
     drop(endpoint);
-    pass_on(records, &report_url, &activity_id, registration).await
+    pass_on(tickets, &report_url, &activity_id, registration).await
 }
 
 async fn pass_on(
-    mut records: watch::Receiver<Vec<u8>>,
+    mut tickets: watch::Receiver<String>,
     report_url: &str,
     activity_id: &str,
     registration: Registration,
 ) {
-    let mut passed = registration.record;
+    let mut passed = registration.ticket;
     loop {
-        let record = records.borrow_and_update().clone();
-        if record != passed {
+        let ticket = tickets.borrow_and_update().clone();
+        if ticket != passed {
             update(
                 report_url,
                 activity_id,
                 &registration.id,
-                Some(record.clone()),
+                Some(ticket.clone()),
             )
             .await;
-            passed = record;
+            passed = ticket;
         }
-        if records.changed().await.is_err() {
+        if tickets.changed().await.is_err() {
             break;
         }
     }
@@ -321,21 +341,21 @@ async fn update(
     report_url: &str,
     activity_id: &str,
     registration_id: &str,
-    record: Option<Vec<u8>>,
+    ticket: Option<String>,
 ) {
-    let what = match record {
-        Some(_) => "renewed record",
+    let what = match ticket {
+        Some(_) => "new ticket",
         None => "closure",
     };
     let sent = bus::service(report_url).send(UpdateEndpoint {
         activity_id: activity_id.to_string(),
         registration_id: registration_id.to_string(),
-        record,
+        ticket,
     });
     match tokio::time::timeout(UPDATE_TIMEOUT, sent).await {
         Ok(Ok(Ok(()))) => log::debug!("ExeUnit endpoint: {what} passed on"),
         Ok(Ok(Err(e))) => log::debug!("ExeUnit endpoint: {what} refused: {e}"),
-        // The requestor redials with the record it has.
+        // The provider gives the requestor our ticket of the admission.
         Ok(Err(e)) => log::debug!("ExeUnit endpoint: {what} not passed on: {e}"),
         Err(_) => log::debug!("ExeUnit endpoint: {what} not passed on in time"),
     }
@@ -365,18 +385,20 @@ impl Handler<Shutdown> for EndpointService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
     use std::time::SystemTime;
 
     use ya_client_model::activity::{ActivityState, State, StatePair};
     use ya_client_model::market::agreement::State as AgreementState;
     use ya_client_model::market::Agreement;
     use ya_core_model::activity::local::SetState as SetActivityState;
-    use ya_core_model::activity::{self, RpcMessageError};
     use ya_core_model::net::local::DataChannelConfig;
     use ya_core_model::net::GenericNetError;
     use ya_core_model::{identity, market};
-    use ya_data_channel::golem_p2p::{Endpoint, Identities, InMemorySigner, VerifiedRecord};
+    use ya_data_channel::endpoint::{decode_ticket, RequestorEndpoint};
     use ya_data_channel::gsb;
+    use ya_data_channel::iroh::endpoint::Connection;
+    use ya_data_channel::voucher::testing::TestSigner;
     use ya_data_channel::voucher::SignedVoucher;
     use ya_sb_proto::codec::GsbMessage;
     use ya_service_bus::ResponseChunk;
@@ -387,6 +409,8 @@ mod tests {
         std::env::set_var("GSB_URL", "unix:/nonexistent/exe-unit-endpoint-test.sock");
     }
 
+    /// The net's answer without a relay. All addresses: the machine a test
+    /// runs on may have no public one.
     fn config(transport: &str, exeunit_endpoint: bool) -> DataChannelConfig {
         DataChannelConfig {
             relay_urls: Vec::new(),
@@ -394,6 +418,7 @@ mod tests {
             transport: transport.into(),
             versions: vec![CALLS_VERSION],
             exeunit_endpoint,
+            addresses: "all".into(),
         }
     }
 
@@ -417,7 +442,6 @@ mod tests {
     fn registered() -> RegisterEndpointResult {
         RegisterEndpointResult::Registered {
             registration_id: "r1".into(),
-            requestor_record: Vec::new(),
         }
     }
 
@@ -551,35 +575,38 @@ mod tests {
         }
     }
 
-    /// Each renewed record goes to the provider's yagna once, and the
-    /// closure after the last.
+    /// Each new ticket goes to the provider's yagna once, and the closure
+    /// after the last.
     #[actix_rt::test]
-    async fn records_passed_on() {
-        let report_url = "/local/test-endpoint/records";
+    async fn tickets_passed_on() {
+        let report_url = "/local/test-endpoint/tickets";
         let got = Rc::new(RefCell::new(Vec::new()));
         let seen = got.clone();
         let _ = bus::bind(report_url, move |msg: UpdateEndpoint| {
             seen.borrow_mut().push(msg);
             async { Ok(()) }
         });
-        let (tx, rx) = watch::channel(vec![1]);
+        let (tx, rx) = watch::channel("t1".to_string());
         let registration = Registration {
             id: "r1".into(),
-            record: vec![1],
+            ticket: "t1".into(),
         };
         let passing = tokio::task::spawn_local(pass_on(rx, report_url, "act", registration));
         tokio::task::yield_now().await;
-        tx.send(vec![2]).unwrap();
+        tx.send("t2".into()).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         // The same again: not passed on.
-        tx.send(vec![2]).unwrap();
+        tx.send("t2".into()).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        tx.send(vec![3]).unwrap();
+        tx.send("t3".into()).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         drop(tx);
         passing.await.unwrap();
-        let got: Vec<_> = got.borrow().iter().map(|m| m.record.clone()).collect();
-        assert_eq!(got, vec![Some(vec![2]), Some(vec![3]), None]);
+        let got: Vec<_> = got.borrow().iter().map(|m| m.ticket.clone()).collect();
+        assert_eq!(
+            got,
+            vec![Some("t2".to_string()), Some("t3".to_string()), None]
+        );
     }
 
     /// A stand-in for the ExeUnit's handler of `StreamExecBatchResults`.
@@ -634,7 +661,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use ya_data_channel::exeunit::Outcome;
 
-        let (r, p) = (to_p2p(node(1)), to_p2p(node(2)));
+        let (r, p) = (node(1), node(2));
         let silent = Rc::new(RefCell::new(None));
         let batches = Batches(silent.clone()).start();
         let _ = ya_service_bus::actix_rpc::binds::<activity::StreamExecBatchResults>(
@@ -673,7 +700,7 @@ mod tests {
                 let gone = async {
                     let _ = gone.await;
                 };
-                let outcome = server.serve_call_until(r, &mut recv, &mut send, gone).await;
+                let outcome = server.serve_call_until(&mut recv, &mut send, gone).await;
                 drop((recv, send));
                 let mut buf = Vec::new();
                 let _ = client.read_to_end(&mut buf).await;
@@ -777,16 +804,16 @@ mod tests {
         }
     }
 
-    /// One call of the requestor `r` on the ExeUnit's endpoint `e`, as the
-    /// requestor's yagna sends it; returns the replies.
+    /// One call of the requestor `r` on its connection to the ExeUnit's
+    /// endpoint, as the requestor's yagna sends it; returns the replies.
     async fn call(
-        ep: &Endpoint,
-        e: ya_data_channel::NodeId,
+        conn: &Connection,
+        r: NodeId,
         address: String,
         body: Vec<u8>,
     ) -> Vec<(gsb::Reply, bool)> {
-        let (mut send, mut recv) = ep.open_bi(e).await.unwrap();
-        let frame = gsb::encode_request(ep.node_id(), address, "1".into(), body, false).unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let frame = gsb::encode_request(r, address, "1".into(), body, false).unwrap();
         send.write_all(&frame).await.unwrap();
         send.finish().unwrap();
         let buf = recv.read_to_end(1 << 20).await.unwrap();
@@ -799,37 +826,46 @@ mod tests {
         replies
     }
 
+    /// A requestor endpoint on loopback.
+    async fn requestor_endpoint() -> RequestorEndpoint {
+        RequestorEndpoint::bind(&EndpointConfig {
+            bind_addr: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            addresses: Addresses::All,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+    }
+
     /// The ExeUnit's endpoint with the provider's real activity service
     /// and the net's answer without a relay: registered before
-    /// `Initialized`, offered in the `Create` answer, dialed by a requestor
-    /// from the offer's record alone (no discovery), its call answered on
-    /// the ExeUnit's local bus; the current offer for the requestor, until
-    /// the activity ends.
+    /// `Initialized`, announced in the `Create` answer; the requestor's
+    /// `ConnectEndpoint` has the ExeUnit admit the requestor's endpoint,
+    /// whose dial from the offer's ticket alone (no discovery) gets its
+    /// call answered on the ExeUnit's local bus. `ConnectEndpoint` for the
+    /// requestor only, until the activity ends.
     #[serial_test::serial]
     async fn link_with_the_provider() {
         no_router();
-        // Identities: the requestor `r` (also its golem-p2p endpoint), and
-        // the provider `p`, whose identity service signs here.
-        let signer = InMemorySigner::new();
-        let r_p2p = signer.generate();
-        let p_p2p = signer.generate();
-        let (r, p) = (
-            NodeId::from(*r_p2p.as_bytes()),
-            NodeId::from(*p_p2p.as_bytes()),
-        );
+        // The requestor `r` and the provider `p`, whose identity service
+        // signs here.
+        let signer = TestSigner::new();
+        let (r, p) = (signer.generate(), signer.generate());
         let approved = agreement(p, r);
         let _ = bus::bind(market::local::BUS_ID, move |_: market::GetAgreement| {
             let agreement = approved.clone();
             async move { Ok(agreement) }
         });
-        let key = signer.clone();
         let _ = bus::bind(identity::BUS_ID, move |msg: identity::Sign| {
             let mut digest = [0u8; 32];
             digest.copy_from_slice(&msg.payload);
-            let signature = key.sign_blocking(to_p2p(msg.node_id), &digest).unwrap();
-            async move { Ok(signature.as_bytes().to_vec()) }
+            let signature = signer.sign(msg.node_id, &digest).unwrap();
+            async move { Ok(signature) }
         });
-        ya_net::exeunit_endpoint::bind(&ya_net::exeunit_endpoint::Settings::default());
+        ya_net::exeunit_endpoint::bind(&ya_net::exeunit_endpoint::Settings {
+            exeunit_endpoint_addresses: ya_net::exeunit_endpoint::Addresses::All,
+            ..Default::default()
+        });
         let db = ya_persistence::executor::DbExecutor::in_memory(&format!(
             "exe-unit-endpoint-{}",
             hex::encode(rand::random::<[u8; 8]>())
@@ -890,16 +926,7 @@ mod tests {
 
         let created = create.await.unwrap().unwrap().unwrap();
         assert_eq!(created.activity_id(), activity_id);
-        let offer = created.endpoint().unwrap().clone();
-        let voucher = SignedVoucher::verify(&offer.voucher, SystemTime::now()).unwrap();
-        assert_eq!(
-            (voucher.principal(), voucher.counterparty()),
-            (p_p2p, r_p2p)
-        );
-        assert_eq!(voucher.activity_id, activity_id);
-        let record = VerifiedRecord::verify(&offer.record).unwrap();
-        assert_eq!(record.identities(), [voucher.subject()]);
-        assert!(record.relay_urls().is_empty());
+        assert_eq!(created.endpoint().unwrap().versions, vec![CALLS_VERSION]);
 
         // The ExeUnit answers on its local bus.
         let _ = bus::bind(
@@ -909,19 +936,38 @@ mod tests {
                 Ok(Vec::new())
             },
         );
-        let requestor = Endpoint::builder(signer.clone(), Identities::new(r_p2p))
-            .bind()
+        let requestor = requestor_endpoint().await;
+        let connect = |caller: NodeId, ticket: String| {
+            bus::service(activity::BUS_ID).send_as(
+                caller,
+                activity::ConnectEndpoint {
+                    activity_id: activity_id.clone(),
+                    ticket,
+                    versions: vec![CALLS_VERSION],
+                },
+            )
+        };
+        let offer = connect(r, requestor.ticket().await)
             .await
+            .unwrap()
+            .unwrap()
             .unwrap();
-        requestor.record_store().insert(&record);
+        let voucher = SignedVoucher::verify(&offer.voucher, SystemTime::now()).unwrap();
+        assert_eq!((voucher.principal(), voucher.counterparty()), (p, r));
+        assert_eq!(voucher.activity_id, activity_id);
+        let addr = decode_ticket(&offer.ticket).unwrap();
+        assert_eq!(addr.id.as_bytes(), &voucher.subject_endpoint);
+        assert_eq!(addr.relay_urls().count(), 0);
+        let conn = requestor.connect(addr).await.unwrap();
+
         let body = ya_service_bus::serialization::to_vec(&activity::GetRunningCommand {
             activity_id: activity_id.clone(),
             timeout: Some(1.0),
         })
         .unwrap();
         let replies = call(
-            &requestor,
-            voucher.subject(),
+            &conn,
+            r,
             format!("/net/{p}/exeunit/{activity_id}/GetRunningCommand"),
             body,
         )
@@ -939,26 +985,16 @@ mod tests {
             1
         );
 
-        // The current offer, for the requestor only.
-        let ask = |caller: NodeId| {
-            bus::service(activity::BUS_ID).send_as(
-                caller,
-                activity::GetEndpoint {
-                    activity_id: activity_id.clone(),
-                },
-            )
-        };
-        let current = ask(r).await.unwrap().unwrap().unwrap();
-        assert_eq!(current.record, offer.record);
-        let renewed = SignedVoucher::verify(&current.voucher, SystemTime::now()).unwrap();
-        assert_eq!(renewed.subject(), voucher.subject());
-        assert_ne!(renewed.nonce, voucher.nonce);
+        // For the requestor only: the provider is refused, and the ExeUnit
+        // is not told.
+        let other = requestor_endpoint().await;
         assert!(matches!(
-            ask(p).await.unwrap(),
+            connect(p, other.ticket().await).await.unwrap(),
             Err(RpcMessageError::Forbidden(_))
         ));
+        assert!(!conn.close_reason().is_some());
 
-        // Ended: no offer, and the endpoint closes.
+        // Ended: no offer.
         bus::service(activity::local::BUS_ID)
             .send(SetActivityState::new(
                 activity_id.clone(),
@@ -968,8 +1004,66 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(ask(r).await.unwrap().unwrap(), None);
+        assert_eq!(
+            connect(r, requestor.ticket().await).await.unwrap().unwrap(),
+            None
+        );
         endpoint.close().await;
         requestor.close().await;
+        other.close().await;
+    }
+
+    /// An older requestor never connects: the endpoint closes after its
+    /// time (60 s; shorter here), tells the provider's yagna, and admits
+    /// nobody after that.
+    #[serial_test::serial]
+    async fn closed_without_the_requestor() {
+        no_router();
+        let report_url = "/local/test-endpoint/unused";
+        provider(
+            report_url,
+            Answer::Is(config("auto", true)),
+            Answer::Is(registered()),
+        );
+        let updates = Rc::new(RefCell::new(Vec::new()));
+        let seen = updates.clone();
+        let _ = bus::bind(report_url, move |msg: UpdateEndpoint| {
+            seen.borrow_mut().push(msg.ticket);
+            async { Ok(()) }
+        });
+        let endpoint = ExeUnitEndpoint::start(
+            Some("unused".into()),
+            Some(report_url.into()),
+            Some(node(1)),
+            Some(node(2)),
+            Instant::now(),
+        )
+        .unwrap();
+        endpoint.prepare().await;
+        assert_eq!(endpoint.take_registration().as_deref(), Some("r1"));
+        endpoint.initialized_within(Duration::from_secs(1));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(endpoint.endpoint.borrow().is_some());
+        for _ in 0..100 {
+            if updates.borrow().last() == Some(&None) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(endpoint.endpoint.borrow().is_none());
+        assert_eq!(updates.borrow().last(), Some(&None));
+        let ticket = requestor_endpoint().await.ticket().await;
+        let admit = bus::service(activity::exeunit::local_bus_id("unused"))
+            .send(AdmitRequestorEndpoint {
+                activity_id: "unused".into(),
+                ticket,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(admit, Err(RpcMessageError::Service(_))),
+            "{:?}",
+            admit
+        );
     }
 }

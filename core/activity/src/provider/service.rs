@@ -240,7 +240,7 @@ async fn create_activity_gsb(
     );
     counter!("activity.provider.created", 1);
 
-    let endpoint = exeunit_endpoint::take_offer(&activity_id).map(Box::new);
+    let endpoint = exeunit_endpoint::take_offer(&activity_id);
     Ok(if credentials.is_none() && endpoint.is_none() {
         activity::CreateResponseCompat::ActivityId(activity_id)
     } else {

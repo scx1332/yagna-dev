@@ -1,5 +1,5 @@
-//! GSB frames on golem-p2p streams, as yagna's hybrid net writes them: a
-//! big-endian length and a protobuf `Packet`. The ExeUnit's endpoint
+//! GSB frames on the link's QUIC streams, as yagna's hybrid net writes
+//! them: a big-endian length and a protobuf `Packet`. The ExeUnit's endpoint
 //! ([`crate::exeunit`]) takes the same `CallRequest` frames as the
 //! provider's yagna and answers with the same `CallReply` frames, so a
 //! requestor can send one request buffer to either.

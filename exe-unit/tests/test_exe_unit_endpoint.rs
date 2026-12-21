@@ -1,9 +1,11 @@
 //! The ExeUnit with its own endpoint, started by the provider's real
-//! activity service: the requestor's `Create` gets the endpoint's offer,
-//! and a requestor (a plain golem-p2p endpoint, no yagna) dials it from the
-//! offer's record alone and sends its calls there, where the ExeUnit
-//! answers them.
+//! activity service: the requestor's `Create` answer says the ExeUnit has
+//! an endpoint; the requestor's `ConnectEndpoint` gets its offer once the
+//! ExeUnit admitted the requestor's endpoint, and a requestor (a plain
+//! iroh endpoint, no yagna) dials it from the offer's ticket alone and
+//! sends its calls there, where the ExeUnit answers them.
 
+use std::net::SocketAddr;
 use std::time::{Duration, SystemTime};
 
 use test_context::test_context;
@@ -14,8 +16,13 @@ use ya_client_model::market::Agreement;
 use ya_client_model::NodeId;
 use ya_core_model::activity::{self, RpcMessageError};
 use ya_core_model::{identity, market};
-use ya_data_channel::golem_p2p::{Endpoint, Identities, InMemorySigner, VerifiedRecord};
+use ya_data_channel::codes;
+use ya_data_channel::endpoint::{decode_ticket, Addresses, EndpointConfig, RequestorEndpoint};
+use ya_data_channel::exeunit::CALLS_VERSION;
 use ya_data_channel::gsb;
+use ya_data_channel::iroh::endpoint::{Connection, ConnectionError};
+use ya_data_channel::iroh::EndpointAddr;
+use ya_data_channel::voucher::testing::TestSigner;
 use ya_data_channel::voucher::SignedVoucher;
 use ya_framework_basic::async_drop::DroppableTestContext;
 use ya_framework_basic::log::enable_logs;
@@ -45,10 +52,6 @@ impl ya_service_api_interfaces::Provider<ya_activity::service::Activity, ya_acti
     fn component(&self) -> ya_activity::TrackerRef {
         self.tracker.clone()
     }
-}
-
-fn to_node(id: ya_data_channel::NodeId) -> NodeId {
-    NodeId::from(*id.as_bytes())
 }
 
 /// The agreement of the test resources, between `provider` and
@@ -89,17 +92,57 @@ fn market_agreement(agreement_id: &str, provider: NodeId, requestor: NodeId) -> 
     .unwrap()
 }
 
-/// One call of the requestor on the ExeUnit's endpoint `e`, as the
-/// requestor's yagna sends it; returns the body of its only reply.
+/// A requestor endpoint on loopback.
+async fn requestor_endpoint() -> RequestorEndpoint {
+    RequestorEndpoint::bind(&EndpointConfig {
+        bind_addr: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        addresses: Addresses::All,
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+}
+
+/// `ConnectEndpoint` of the requestor `r` with the ticket of `requestor`:
+/// the ExeUnit's address, checked against the voucher.
+async fn connect_endpoint(
+    r: NodeId,
+    p: NodeId,
+    activity_id: &str,
+    requestor: &RequestorEndpoint,
+) -> Option<EndpointAddr> {
+    let offer = bus::service(activity::BUS_ID)
+        .send_as(
+            r,
+            activity::ConnectEndpoint {
+                activity_id: activity_id.into(),
+                ticket: requestor.ticket().await,
+                versions: vec![CALLS_VERSION],
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap()?;
+    let voucher = SignedVoucher::verify(&offer.voucher, SystemTime::now()).unwrap();
+    assert_eq!((voucher.principal(), voucher.counterparty()), (p, r));
+    assert_eq!(voucher.activity_id, activity_id);
+    let addr = decode_ticket(&offer.ticket).unwrap();
+    assert_eq!(addr.id.as_bytes(), &voucher.subject_endpoint);
+    Some(addr)
+}
+
+/// One call of the requestor `r` on its connection to the ExeUnit's
+/// endpoint, as the requestor's yagna sends it; returns the body of its
+/// only reply.
 async fn call<T: serde::Serialize>(
-    ep: &Endpoint,
-    e: ya_data_channel::NodeId,
+    conn: &Connection,
+    r: NodeId,
     address: String,
     msg: &T,
 ) -> Vec<u8> {
     let body = serialization::to_vec(msg).unwrap();
-    let (mut send, mut recv) = ep.open_bi(e).await.unwrap();
-    let frame = gsb::encode_request(ep.node_id(), address, "1".into(), body, false).unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let frame = gsb::encode_request(r, address, "1".into(), body, false).unwrap();
     send.write_all(&frame).await.unwrap();
     send.finish().unwrap();
     let buf = recv.read_to_end(1 << 20).await.unwrap();
@@ -121,12 +164,10 @@ async fn test_exe_unit_endpoint(ctx: &mut DroppableTestContext) -> anyhow::Resul
     let dir = temp_dir!("exe-unit-endpoint")?;
     let temp_dir = dir.path();
 
-    // The requestor `r` (also its golem-p2p endpoint) and the provider `p`,
-    // whose identity service signs here.
-    let signer = InMemorySigner::new();
-    let r_p2p = signer.generate();
-    let p_p2p = signer.generate();
-    let (r, p) = (to_node(r_p2p), to_node(p_p2p));
+    // The requestor `r` and the provider `p`, whose identity service signs
+    // here.
+    let signer = TestSigner::new();
+    let (r, p) = (signer.generate(), signer.generate());
     let agreement_json = agreement(p, r);
     let agreement_path = temp_dir.join("agreement.json");
     std::fs::write(&agreement_path, agreement_json.to_string())?;
@@ -136,18 +177,19 @@ async fn test_exe_unit_endpoint(ctx: &mut DroppableTestContext) -> anyhow::Resul
         let agreement = approved.clone();
         async move { Ok(agreement) }
     });
-    let key = signer.clone();
     let _ = bus::bind(identity::BUS_ID, move |msg: identity::Sign| {
         let mut digest = [0u8; 32];
         digest.copy_from_slice(&msg.payload);
-        let id = ya_data_channel::NodeId::from_bytes(msg.node_id.into_array());
-        let signature = key.sign_blocking(id, &digest).unwrap();
-        async move { Ok(signature.as_bytes().to_vec()) }
+        let signature = signer.sign(msg.node_id, &digest).unwrap();
+        async move { Ok(signature) }
     });
 
-    // The provider's yagna: its net's answer (no relay) and the activity
-    // service.
-    ya_net::exeunit_endpoint::bind(&ya_net::exeunit_endpoint::Settings::default());
+    // The provider's yagna: its net's answer (no relay, all addresses: the
+    // machine may have no public one) and the activity service.
+    ya_net::exeunit_endpoint::bind(&ya_net::exeunit_endpoint::Settings {
+        exeunit_endpoint_addresses: ya_net::exeunit_endpoint::Addresses::All,
+        ..Default::default()
+    });
     let db = DbExecutor::in_memory("exe-unit-endpoint")?;
     let mut tracker = ya_activity::TrackerRef::create();
     let (_, mut events) = tracker.subscribe().await?;
@@ -177,27 +219,22 @@ async fn test_exe_unit_endpoint(ctx: &mut DroppableTestContext) -> anyhow::Resul
 
     let created = create.await?.unwrap().unwrap();
     assert_eq!(created.activity_id(), activity_id);
-    let offer = created
+    let endpoint = created
         .endpoint()
         .expect("an endpoint in the Create answer");
-    let voucher = SignedVoucher::verify(&offer.voucher, SystemTime::now()).unwrap();
-    assert_eq!(
-        (voucher.principal(), voucher.counterparty()),
-        (p_p2p, r_p2p)
-    );
-    let record = VerifiedRecord::verify(&offer.record).unwrap();
-    let e = voucher.subject();
-    assert_eq!(record.identities(), [e]);
+    assert_eq!(endpoint.versions, vec![CALLS_VERSION]);
 
-    // The requestor dials from the record and calls the ExeUnit.
-    let requestor = Endpoint::builder(signer.clone(), Identities::new(r_p2p))
-        .bind()
-        .await?;
-    requestor.record_store().insert(&record);
+    // The requestor connects: the ExeUnit admits its endpoint, which dials
+    // from the ticket and calls the ExeUnit.
+    let requestor = requestor_endpoint().await;
+    let addr = connect_endpoint(r, p, &activity_id, &requestor)
+        .await
+        .expect("an offer");
+    let conn = requestor.connect(addr.clone()).await.unwrap();
     let exeunit = |method: &str| format!("/net/{p}/exeunit/{activity_id}/{method}");
     let running = call(
-        &requestor,
-        e,
+        &conn,
+        r,
         exeunit("GetRunningCommand"),
         &activity::GetRunningCommand {
             activity_id: activity_id.clone(),
@@ -214,8 +251,8 @@ async fn test_exe_unit_endpoint(ctx: &mut DroppableTestContext) -> anyhow::Resul
     }
     // The ExeUnit's own checks apply: another activity is refused.
     let refused = call(
-        &requestor,
-        e,
+        &conn,
+        r,
         exeunit("GetRunningCommand"),
         &activity::GetRunningCommand {
             activity_id: "another".into(),
@@ -230,22 +267,34 @@ async fn test_exe_unit_endpoint(ctx: &mut DroppableTestContext) -> anyhow::Resul
         other => panic!("{:?}", other),
     }
 
-    // The current offer, from the provider.
-    let current = bus::service(activity::BUS_ID)
-        .send_as(
-            r,
-            activity::GetEndpoint {
-                activity_id: activity_id.clone(),
-            },
-        )
-        .await??
-        .expect("a current offer");
-    assert_eq!(current.record, offer.record);
+    // The requestor connects again from another endpoint: the ExeUnit
+    // takes it in place of the first, whose connection it closes and which
+    // it refuses after that.
+    let second = requestor_endpoint().await;
+    let again = connect_endpoint(r, p, &activity_id, &second)
+        .await
+        .expect("an offer");
+    assert_eq!(again.id, addr.id);
+    let reason = tokio::time::timeout(Duration::from_secs(10), conn.closed()).await?;
+    assert!(
+        matches!(&reason, ConnectionError::ApplicationClosed(c) if c.error_code == codes::NOT_ADMITTED),
+        "{:?}",
+        reason
+    );
+    if let Ok(conn) = requestor.connect(addr.clone()).await {
+        let reason = tokio::time::timeout(Duration::from_secs(10), conn.closed()).await?;
+        assert!(
+            matches!(&reason, ConnectionError::ApplicationClosed(c) if c.error_code == codes::NOT_ADMITTED),
+            "{:?}",
+            reason
+        );
+    }
+    let conn = second.connect(again).await.unwrap();
 
     // A batch, run and followed on the endpoint.
     let batch = call(
-        &requestor,
-        e,
+        &conn,
+        r,
         exeunit("Exec"),
         &activity::Exec {
             activity_id: activity_id.clone(),
@@ -260,8 +309,8 @@ async fn test_exe_unit_endpoint(ctx: &mut DroppableTestContext) -> anyhow::Resul
     let results = async {
         loop {
             let results = call(
-                &requestor,
-                e,
+                &conn,
+                r,
                 exeunit("GetExecBatchResults"),
                 &activity::GetExecBatchResults {
                     activity_id: activity_id.clone(),
@@ -284,15 +333,8 @@ async fn test_exe_unit_endpoint(ctx: &mut DroppableTestContext) -> anyhow::Resul
 
     // Ended: no offer any more.
     exe.shutdown().await?;
-    let after = bus::service(activity::BUS_ID)
-        .send_as(
-            r,
-            activity::GetEndpoint {
-                activity_id: activity_id.clone(),
-            },
-        )
-        .await??;
-    assert_eq!(after, None);
+    assert_eq!(connect_endpoint(r, p, &activity_id, &requestor).await, None);
     requestor.close().await;
+    second.close().await;
     Ok(())
 }
