@@ -17,8 +17,8 @@ packet-trace-enable = [
 
 [dependencies]
 ya-client-model.workspace = true
-ya-core-model = { workspace = true, features = ["net", "identity"] }
-# Relay items and the calls version of the ExeUnits' own endpoints
+ya-core-model = { workspace = true, features = ["activity", "identity", "market", "net"] }
+# The ExeUnits' own endpoints: settings, and the requestor's links to them
 ya-data-channel.workspace = true
 
 ya-relay-client = { workspace = true }
@@ -44,7 +44,7 @@ serde_json = "1.0"
 structopt = "0.3"
 strum = { workspace = true }
 thiserror = "1.0"
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-stream = "0.1.8"
 
 bytes = { version = "1" }

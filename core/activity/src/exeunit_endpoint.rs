@@ -14,8 +14,11 @@
 //! Nothing here fails an activity: without the endpoint, calls take the
 //! provider's yagna.
 //!
-//! The requestor side is not in this yagna: requestors send every call
-//! through the provider's yagna.
+//! Requestor side: the offer of a `Create` answer goes to the net
+//! (`AdmitExeUnitEndpoint`), which checks it and keeps a link to the
+//! ExeUnit for the allowlisted calls of the activity; destroying the
+//! activity drops the link (`RevokeExeUnitEndpoint`). Without a link the
+//! calls go through the provider's yagna, as before.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -27,7 +30,9 @@ use ya_client_model::market::{Agreement, Role};
 use ya_client_model::NodeId;
 use ya_core_model::activity::local::{RegisterEndpoint, RegisterEndpointResult, UpdateEndpoint};
 use ya_core_model::activity::{self, DataChannelOffer, GetEndpoint, RpcMessageError};
-use ya_core_model::net::local::GetDataChannelConfig;
+use ya_core_model::net::local::{
+    AdmitExeUnitEndpoint, GetDataChannelConfig, RevokeExeUnitEndpoint,
+};
 use ya_core_model::{identity, net};
 use ya_data_channel::exeunit::CALLS_VERSION;
 use ya_data_channel::golem_p2p::VerifiedRecord;
@@ -529,6 +534,67 @@ async fn current_offer(
     }))
 }
 
+/// Requestor: the provider created the activity. An answer with an
+/// ExeUnit endpoint (a provider with the feature on) admits it; a bare
+/// activity ID (an older provider, or the feature off) changes nothing.
+pub(crate) async fn on_created(agreement: &Agreement, created: &activity::CreateResponseCompat) {
+    if let Some(offer) = created.endpoint() {
+        admit(agreement, created.activity_id(), offer).await;
+    }
+}
+
+/// Requestor: hands the ExeUnit endpoint of a `Create` answer to the net,
+/// which checks the offer against the agreement and dials the endpoint.
+/// Logs and gives up on any failure: the calls then go to the provider.
+async fn admit(agreement: &Agreement, activity_id: &str, offer: &DataChannelOffer) {
+    let admit = bus::service(net::local::BUS_ID).send(AdmitExeUnitEndpoint {
+        activity_id: activity_id.to_string(),
+        agreement_id: agreement.agreement_id.clone(),
+        requestor_id: *agreement.requestor_id(),
+        provider_id: *agreement.provider_id(),
+        voucher: offer.voucher.clone(),
+        record: offer.record.clone(),
+        versions: offer.versions.clone(),
+    });
+    let admitted = match tokio::time::timeout(LOCAL_CALL, admit).await {
+        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(Err(e))) => Err(e.to_string()),
+        // Another net backend.
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("net did not answer".into()),
+    };
+    match admitted {
+        Ok(()) => log::info!("ExeUnit endpoint of activity {activity_id} admitted"),
+        Err(e) => log::info!(
+            "ExeUnit endpoint of activity {activity_id} not used: {e}; calls go to the provider"
+        ),
+    }
+}
+
+/// Requestor: the activity was destroyed (or its destroy failed); the net
+/// drops its link and stops dialing. Sent for every activity, as nothing
+/// here keeps which ones have a link: the net answers at once when it has
+/// none, starts nothing and sends nothing to other nodes.
+pub(crate) async fn revoke(activity_id: &str) {
+    let revoke = bus::service(net::local::BUS_ID).send(RevokeExeUnitEndpoint {
+        activity_id: activity_id.to_string(),
+    });
+    match tokio::time::timeout(LOCAL_CALL, revoke).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => log::debug!("ExeUnit endpoint of activity {activity_id}: revoke: {e}"),
+        Ok(Err(e)) => log::debug!("ExeUnit endpoint of activity {activity_id}: revoke: {e}"),
+        Err(_) => log::debug!("ExeUnit endpoint of activity {activity_id}: revoke timed out"),
+    }
+}
+
+/// Tests that bind services on the bus, which is one for the process, run
+/// one at a time.
+#[cfg(test)]
+static BUS_TESTS: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+
+#[cfg(test)]
+mod link_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,6 +890,8 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use ya_core_model::net::local::DataChannelConfig;
 
+        let _bus = BUS_TESTS.lock().await;
+
         let db =
             DbExecutor::in_memory(&format!("exeunit-endpoint-{}", uuid::Uuid::new_v4())).unwrap();
         db.apply_migration(crate::db::migrations::MIGRATIONS)
@@ -884,7 +952,11 @@ mod tests {
         assert!(offers.reserve("a2", Instant::now()));
     }
 
-    fn agreement(provider: NodeId, requestor: NodeId, state: AgreementState) -> Agreement {
+    pub(super) fn agreement(
+        provider: NodeId,
+        requestor: NodeId,
+        state: AgreementState,
+    ) -> Agreement {
         serde_json::from_value(serde_json::json!({
             "agreementId": "agreement",
             "demand": {
@@ -960,6 +1032,7 @@ mod tests {
     /// voucher, for the agreement's requestor only.
     #[actix_rt::test]
     async fn current_offer_for_the_requestor() {
+        let _bus = BUS_TESTS.lock().await;
         let signer = InMemorySigner::new();
         let p = NodeId::from(*signer.generate().as_bytes());
         let r = NodeId::from([2u8; 20]);

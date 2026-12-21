@@ -1,14 +1,24 @@
-//! What the provider's ExeUnits ask before they start an endpoint of their
-//! own (`GetDataChannelConfig`): whether to, and which relays it uses.
+//! ExeUnits' own endpoints, in both roles.
 //!
-//! The ExeUnit's endpoint is a golem-p2p endpoint apart from this net; its
-//! relays are golem-p2p relays, not the ya-relay server of this net
-//! (`YA_NET_RELAY_HOST`). Without a relay the endpoint uses direct paths
-//! only: a requestor reaches it when it can reach one of its addresses,
-//! and otherwise sends its calls through this net, as before.
+//! * Provider: what the ExeUnits ask before they start an endpoint of
+//!   their own (`GetDataChannelConfig`): whether to, and which relays it
+//!   uses.
+//! * Requestor: the activity service hands over the endpoint of a `Create`
+//!   answer (`AdmitExeUnitEndpoint`, see [`requestor`]); the allowlisted
+//!   calls of that activity (`Exec` and the batch result calls) then go
+//!   straight to the ExeUnit, on a golem-p2p endpoint of the requestor
+//!   identity. Every other call, and every call of an activity
+//!   without a link, goes through this net as before.
 //!
-//! The settings are read once, when the net starts; an invalid one turns
-//! ExeUnit endpoints off (with a warning) and never stops yagna.
+//! The endpoints are golem-p2p endpoints apart from this net; their relays
+//! are golem-p2p relays, not the ya-relay server of this net
+//! (`YA_NET_RELAY_HOST`). Without a relay they use direct paths only: a
+//! requestor reaches an ExeUnit when it can reach one of its addresses, and
+//! otherwise sends its calls through this net, as before.
+//!
+//! The settings are read once, when the net starts, and are the same for
+//! both roles; an invalid one turns ExeUnit endpoints off (with a warning)
+//! and never stops yagna.
 
 use std::path::PathBuf;
 
@@ -17,30 +27,40 @@ use strum::{EnumString, IntoStaticStr};
 
 use ya_core_model::net;
 use ya_core_model::net::local::{DataChannelConfig, GetDataChannelConfig};
+use ya_core_model::NodeId;
 use ya_data_channel::client::relay_configs;
 use ya_data_channel::exeunit::CALLS_VERSION;
+use ya_data_channel::golem_p2p;
 use ya_service_bus::typed;
+
+/// The requestor's links: everything that runs on this side.
+mod requestor;
+
+pub(crate) use requestor::LinkCall;
 
 #[derive(StructOpt, Clone, Debug)]
 #[structopt(rename_all = "kebab-case")]
 pub struct Settings {
     /// ExeUnits get endpoints of their own, and requestors that know them
     /// send `Exec` and the batch result calls straight there (`on` or
-    /// `off`). `off` for the whole node: the ExeUnits run as before.
+    /// `off`). `off` for the whole node, in both roles: the ExeUnits run,
+    /// and the calls of activities go, as before.
     #[structopt(long, env = "YA_EXEUNIT_ENDPOINT", default_value = "on")]
     pub exeunit_endpoint: Switch,
-    /// golem-p2p relays of those endpoints (https URLs, comma separated).
-    /// A URL may be followed by `quic=PORT` or `quic=off`: the UDP port of
-    /// the relay's QUIC address discovery, or none. None by default: direct
-    /// paths only.
+    /// golem-p2p relays of those endpoints, and of the requestor's that
+    /// dials them (https URLs, comma separated). A URL may be followed by
+    /// `quic=PORT` or `quic=off`: the UDP port of the relay's QUIC address
+    /// discovery, or none. None by default: direct paths only.
     #[structopt(long, env = "YA_EXEUNIT_ENDPOINT_RELAYS", use_delimiter = true)]
     pub exeunit_endpoint_relays: Vec<String>,
     /// PEM file with extra trusted certificates for those relays, for a
     /// relay with a self-signed or private-CA certificate.
     #[structopt(long, env = "YA_EXEUNIT_ENDPOINT_RELAY_CA")]
     pub exeunit_endpoint_relay_ca: Option<PathBuf>,
-    /// `auto`, or `relay-only`: requestors do not learn the addresses of
-    /// the provider's machine. `relay-only` needs a relay.
+    /// `auto`, or `relay-only`: the other side does not learn the
+    /// addresses of this machine (requestors those of the provider's,
+    /// ExeUnits and providers those of the requestor's). `relay-only` needs
+    /// a relay.
     #[structopt(long, env = "YA_EXEUNIT_ENDPOINT_TRANSPORT", default_value = "auto")]
     pub exeunit_endpoint_transport: Transport,
 }
@@ -120,12 +140,60 @@ pub fn config_answer(settings: &Settings) -> Result<DataChannelConfig, String> {
     })
 }
 
-/// Answers `GetDataChannelConfig` with `settings`.
+/// What the requestor's links did so far, and what there is now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkCounters {
+    /// Calls sent to an ExeUnit on its link.
+    pub link_calls: u64,
+    /// Allowlisted calls of an activity with a link that went through the
+    /// net: the link was down, the path rule or the size ruled it out.
+    pub old_path_calls: u64,
+    /// Calls tried on a link that went through the net after all, as the
+    /// ExeUnit cannot have dispatched them.
+    pub fallbacks: u64,
+    /// Calls cut off on a link after the ExeUnit may have dispatched them;
+    /// the caller got an error.
+    pub failed_calls: u64,
+    /// Dials of a link after its first one.
+    pub redials: u64,
+    /// Current offers given by providers (`GetEndpoint`) and taken.
+    pub refreshed_offers: u64,
+    /// Links now.
+    pub links: usize,
+    /// Links with a connection now.
+    pub connected: usize,
+    /// Endpoints of the links now, one per requestor identity: bound, being
+    /// bound, or failed (bound again for the next offer).
+    pub endpoints: usize,
+}
+
+/// The counters of the requestor's links since the start of the process.
+/// They also go to the metrics (`net.exeunit-link.*`).
+pub fn link_counters() -> LinkCounters {
+    requestor::snapshot()
+}
+
+/// The link a call from `caller` to `remote` (after the net resolved its
+/// address) may go on.
+pub(crate) fn link_for(caller: NodeId, remote: NodeId, address: &str) -> Option<LinkCall> {
+    requestor::link_for(caller, remote, address)
+}
+
+fn to_p2p(id: NodeId) -> golem_p2p::NodeId {
+    golem_p2p::NodeId::from_bytes(id.into_array())
+}
+
+fn from_p2p(id: golem_p2p::NodeId) -> NodeId {
+    NodeId::from(*id.as_bytes())
+}
+
+/// Answers `GetDataChannelConfig` with `settings`, and admits the
+/// requestor's links with them.
 pub fn bind(settings: &Settings) {
-    let answer = match config_answer(settings) {
+    let config = config_answer(settings);
+    match &config {
         Ok(answer) if answer.relay_urls.is_empty() => {
             log::info!("ExeUnit endpoints on, without a relay: direct paths only");
-            answer
         }
         Ok(answer) => {
             log::info!(
@@ -133,7 +201,6 @@ pub fn bind(settings: &Settings) {
                 answer.relay_urls,
                 answer.transport
             );
-            answer
         }
         Err(reason) => {
             if settings.exeunit_endpoint == Switch::Off {
@@ -141,15 +208,25 @@ pub fn bind(settings: &Settings) {
             } else {
                 log::warn!("ExeUnit endpoints off: {reason}");
             }
-            off()
         }
-    };
+    }
+    let answer = config.clone().unwrap_or_else(|_| off());
     let _ = typed::bind(net::local::BUS_ID, move |_: GetDataChannelConfig| {
         futures::future::ok(answer.clone())
     });
+
+    requestor::bind(
+        config
+            .as_ref()
+            .map(requestor::Config::of)
+            .map_err(|reason| {
+                // Not a failure of the activity: its calls go through the net.
+                format!("ExeUnit endpoints off: {reason}")
+            }),
+    );
 }
 
-/// Answers `GetDataChannelConfig` with the settings of the environment.
+/// [`bind`] with the settings of the environment.
 pub fn bind_gsb() {
     match Settings::from_env() {
         Ok(settings) => bind(&settings),
