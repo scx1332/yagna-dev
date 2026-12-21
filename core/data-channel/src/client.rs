@@ -173,7 +173,9 @@ pub fn relay_configs(items: &[String]) -> Result<Vec<RelayConfig>, String> {
     Ok(relays.into_iter().map(|(relay, _)| relay).collect())
 }
 
-fn relay_tls(pem: &str) -> Result<CaTlsConfig, String> {
+/// TLS roots for relays: the embedded ones and those of `pem`, for a relay
+/// with a self-signed or private-CA certificate.
+pub fn relay_tls(pem: &str) -> Result<CaTlsConfig, String> {
     use rustls_pki_types::pem::PemObject;
     use rustls_pki_types::CertificateDer;
 
@@ -1032,18 +1034,21 @@ mod tests {
         requestor.close().await;
     }
 
-    /// golem-p2p renews the record of an ExeUnit endpoint and sends it to
-    /// the connected requestor, whose store keeps it; once the first record
-    /// has expired the requestor redials with the renewed one.
-    ///
-    /// Slow, about 6 minutes: golem-p2p's shortest record lifetime is 60 s,
-    /// and a record counts as expired only 5 minutes (its allowance for
-    /// clock skew) after that.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn renewed_record_reaches_the_peer() {
+    /// A requestor connected to an ExeUnit endpoint whose record lives
+    /// `ttl`, once the endpoint renewed its record and the requestor's
+    /// store has the renewed one.
+    struct Renewed {
+        r: NodeId,
+        p: NodeId,
+        requestor: Endpoint,
+        endpoint: DataEndpoint,
+        conn: golem_p2p::Connection,
+        first: VerifiedRecord,
+    }
+
+    async fn renewed(ttl: Duration) -> Renewed {
         let (r, requestor) = requestor().await;
         let p = NodeId::from_bytes([2; 20]);
-        let ttl = Duration::from_secs(60);
         let endpoint = exe_unit_endpoint(r, p, TransportMode::DirectAndRelay, ttl);
         let mut records = endpoint.watch_record().await.unwrap();
         let first = VerifiedRecord::verify(&records.borrow_and_update()).unwrap();
@@ -1072,6 +1077,46 @@ mod tests {
         };
         let stored = timeout(Duration::from_secs(10), stored).await.unwrap();
         assert!(stored.seq() > first.seq());
+        Renewed {
+            r,
+            p,
+            requestor,
+            endpoint,
+            conn,
+            first,
+        }
+    }
+
+    /// golem-p2p renews the record of an ExeUnit endpoint and sends it to
+    /// the connected requestor, whose store keeps it. About 20 s: a third
+    /// of golem-p2p's shortest record lifetime (60 s).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn renewed_record_reaches_the_peer() {
+        let renewed = renewed(Duration::from_secs(60)).await;
+        renewed.endpoint.close().await;
+        renewed.requestor.close().await;
+    }
+
+    /// Once the first record of an ExeUnit endpoint has expired, the
+    /// requestor redials it with the renewed record its store got over the
+    /// first connection.
+    ///
+    /// Ignored for its length, about 6 minutes: golem-p2p's shortest record
+    /// lifetime is 60 s, and a record counts as expired only 5 minutes (its
+    /// allowance for clock skew) after that. Run it with
+    /// `cargo test -p ya-data-channel --lib -- --ignored client::tests::redial_after_the_first_record_expired`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "about 6 minutes: waits for a record to expire"]
+    async fn redial_after_the_first_record_expired() {
+        let Renewed {
+            r,
+            p,
+            requestor,
+            endpoint,
+            conn,
+            first,
+        } = renewed(Duration::from_secs(60)).await;
+        let e = first.default_id();
 
         // Until the first record has expired.
         let expired = first.expires_at() + MAX_CLOCK_SKEW + Duration::from_secs(1);
