@@ -35,6 +35,12 @@ use crate::proto::codes;
 /// `RegisterEndpoint` and the offer (files are 1).
 pub const CALLS_VERSION: u16 = 2;
 
+/// The offer property by which a provider says its ExeUnits run an
+/// endpoint of their own and open their NAT toward the requestor's record
+/// in `Create`: the versions of the calls protocol they serve, a list of
+/// integers. A requestor sends its record only for a version in common.
+pub const OFFER_PROPERTY: &str = "golem.activity.caps.exeunit-endpoint.versions";
+
 /// The calls the requestor sends to the ExeUnit's endpoint. Anything else
 /// for `/public/exeunit/<A>` (`proxy-http`, SGX calls) keeps the provider's
 /// yagna.

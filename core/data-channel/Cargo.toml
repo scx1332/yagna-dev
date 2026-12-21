@@ -11,6 +11,8 @@ license = "GPL-3.0"
 golem-p2p = { git = "https://github.com/golemfactory/golem-p2p", rev = "814c0a1ec8d5985a63c17df6521461660a65529c", default-features = false }
 # PEM parsing of the relay CA (already in the tree through rustls)
 rustls-pki-types = { version = "1", features = ["std"] }
+# The interfaces and their addresses, as golem-p2p and iroh see them
+netwatch = "0.20"
 # GSB frames of the ExeUnit endpoint's calls, as yagna's net writes them
 ya-sb-proto = { workspace = true }
 ya-service-bus = { workspace = true }

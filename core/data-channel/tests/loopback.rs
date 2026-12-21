@@ -14,7 +14,7 @@ use sha3::{Digest, Sha3_256};
 
 use ya_data_channel::admission::{Admission, AdmissionKind, Admissions};
 use ya_data_channel::client::{
-    ClientConfig, DataEndpoint, DataError, GetStream, Grant, OpenError, RangeConfig,
+    Addresses, ClientConfig, DataEndpoint, DataError, GetStream, Grant, OpenError, RangeConfig,
 };
 use ya_data_channel::golem_p2p::{
     Endpoint, Identities, InMemorySigner, NodeId, TransportMode, VerifiedRecord,
@@ -176,6 +176,7 @@ fn exe_unit(peer: NodeId) -> DataEndpoint {
         relay_ca_pem: None,
         transport: TransportMode::DirectOnly,
         bind_addr: Some(loopback()),
+        addresses: Addresses::All,
         peer,
     })
     .unwrap()

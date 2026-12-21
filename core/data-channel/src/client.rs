@@ -5,7 +5,7 @@
 //! All golem-p2p work runs on the data runtime; callers on other runtimes
 //! await join handles and bounded channels only.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -61,8 +61,97 @@ pub struct ClientConfig {
     pub relay_ca_pem: Option<String>,
     pub transport: TransportMode,
     pub bind_addr: Option<SocketAddr>,
+    /// Which addresses the record lists.
+    pub addresses: Addresses,
     /// `R`: the only peer of this endpoint.
     pub peer: NodeId,
+}
+
+/// Which addresses of this machine an endpoint lists in its record, which
+/// the peer gets (and, for an ExeUnit's, the yagna of both sides).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Addresses {
+    /// Those reachable from the internet. The interfaces with a private,
+    /// link-local or loopback address when the endpoint binds are left out
+    /// whole, also of their public addresses; so are VPN interfaces,
+    /// whenever they come up. Addresses the relays saw, on no interface,
+    /// stay.
+    #[default]
+    Public,
+    /// All that golem-p2p lists: for nodes on one LAN, and tests on one
+    /// machine.
+    All,
+}
+
+impl Addresses {
+    /// As `DataChannelConfig` names it: `all`; anything else, also nothing
+    /// (an older yagna), is `public`.
+    pub fn named(name: &str) -> Addresses {
+        match name {
+            "all" => Addresses::All,
+            _ => Addresses::Public,
+        }
+    }
+}
+
+/// VPN interfaces: their networks span machines, but not the internet.
+const VPN_INTERFACES: &[&str] = &["wg*", "tun*", "tap*", "tailscale*", "zt*", "utun*"];
+
+/// Whether `ip` is reachable from the internet, as golem-p2p ranks
+/// addresses (global unicast).
+fn is_public(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+                // Shared address space (carrier-grade NAT), 100.64.0.0/10.
+                || (a == 100 && (b & 0xc0) == 64))
+        }
+        IpAddr::V6(ip) => ip.segments()[0] & 0xe000 == 0x2000,
+    }
+}
+
+/// The interfaces among `(name, address)` pairs with an address that is
+/// not public. IPv6 link-local addresses do not count: iroh never lists
+/// them, and every IPv6 interface has one.
+fn private_interfaces(pairs: impl IntoIterator<Item = (String, IpAddr)>) -> Vec<String> {
+    let mut names: Vec<String> = pairs
+        .into_iter()
+        .filter(|(_, ip)| match ip.to_canonical() {
+            IpAddr::V6(ip) => !ip.is_unicast_link_local(),
+            IpAddr::V4(_) => true,
+        })
+        .filter(|(_, ip)| !is_public(*ip))
+        .map(|(name, _)| name)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The interface patterns (`Builder::exclude_interface`) for `addresses`:
+/// with `Public`, the interfaces with an address that is not public, as
+/// they are now, and VPN interfaces.
+pub async fn excluded_interfaces(addresses: Addresses) -> Vec<String> {
+    match addresses {
+        Addresses::All => Vec::new(),
+        Addresses::Public => {
+            // The interfaces as golem-p2p and iroh see them.
+            let state = netwatch::interfaces::State::new().await;
+            let pairs = state.interfaces.values().flat_map(|iface| {
+                let name = iface.name().to_string();
+                iface.addrs().map(move |net| (name.clone(), net.addr()))
+            });
+            let mut patterns = private_interfaces(pairs);
+            patterns.extend(VPN_INTERFACES.iter().map(|p| p.to_string()));
+            patterns
+        }
+    }
 }
 
 /// What the requestor granted to a file endpoint.
@@ -224,6 +313,9 @@ async fn bind(cfg: ClientConfig, serve: Serve, ttl: Duration) -> Result<Endpoint
     }
     if let Some(addr) = cfg.bind_addr {
         builder = builder.bind_addr(addr);
+    }
+    for pattern in excluded_interfaces(cfg.addresses).await {
+        builder = builder.exclude_interface(pattern);
     }
     let ep = builder.bind().await.map_err(|e| e.to_string())?;
     tokio::spawn(keep_to_peer(ep.clone(), cfg.peer));
@@ -969,6 +1061,7 @@ mod tests {
             relay_ca_pem: None,
             transport,
             bind_addr: Some(loopback()),
+            addresses: Addresses::All,
             peer: r,
         };
         DataEndpoint::start_with(cfg, Serve::Calls(server), Default::default(), ttl).unwrap()
@@ -1181,5 +1274,72 @@ mod tests {
             relay_tls("-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n")
                 .is_err()
         );
+    }
+
+    /// With `Public`, an interface with any address that is not public is
+    /// left out, whatever else it has; IPv6 link-local addresses do not
+    /// count.
+    #[test]
+    fn private_interfaces_left_out() {
+        let pairs = [
+            ("lo", "127.0.0.1"),
+            ("lo", "::1"),
+            ("eth0", "192.168.1.10"),
+            ("eth0", "2001:db8::10"),
+            ("eth0", "fe80::10"),
+            ("eth1", "203.0.113.7"),
+            ("eth1", "fe80::11"),
+            ("eth2", "100.64.1.1"),
+            ("eth3", "169.254.1.1"),
+            ("eth4", "fd00::1"),
+            ("eth5", "2001:db8::5"),
+            ("eth6", "10.0.0.1"),
+            ("eth6", "10.0.0.2"),
+        ];
+        let pairs = pairs.map(|(name, ip)| (name.to_string(), ip.parse().unwrap()));
+        assert_eq!(
+            private_interfaces(pairs),
+            ["eth0", "eth2", "eth3", "eth4", "eth6", "lo"]
+        );
+        assert_eq!(Addresses::named("all"), Addresses::All);
+        for name in ["public", "", "other"] {
+            assert_eq!(Addresses::named(name), Addresses::Public, "{name:?}");
+        }
+    }
+
+    /// The default record lists no private, link-local or loopback address
+    /// (and here, without relays, none that a relay saw); `All` lists what
+    /// golem-p2p does, at least one. Bound to 127.0.0.1, the default record
+    /// lists nothing.
+    #[tokio::test]
+    async fn addresses_in_the_record() {
+        let record_of = |bind_addr, addresses| async move {
+            let ep = DataEndpoint::start(ClientConfig {
+                relays: Vec::new(),
+                relay_ca_pem: None,
+                transport: TransportMode::DirectOnly,
+                bind_addr,
+                addresses,
+                peer: InMemorySigner::new().generate(),
+            })
+            .unwrap();
+            let record = ep.local_record().await.unwrap();
+            ep.close().await;
+            VerifiedRecord::verify(&record)
+                .unwrap()
+                .record()
+                .direct_addrs
+                .clone()
+        };
+        let public = record_of(None, Addresses::default()).await;
+        assert!(public.iter().all(|a| is_public(a.ip())), "{public:?}");
+        let all = record_of(None, Addresses::All).await;
+        assert!(!all.is_empty());
+        eprintln!("record addresses: public {public:?}, all {all:?}");
+
+        let public = record_of(Some(loopback()), Addresses::default()).await;
+        assert_eq!(public, []);
+        let all = record_of(Some(loopback()), Addresses::All).await;
+        assert!(all.iter().all(|a| a.ip().is_loopback()) && !all.is_empty());
     }
 }
